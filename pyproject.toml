@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mtui-mcp"
+version = "0.1.0"
+description = "MCP Server for manga-translator-ui — empowering AI agents (Antigravity, Codex, Claude Code) to proofread translations, inspect & repair inpainting, and refine manga typesetting & rich-text styling."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+dependencies = [
+    "mcp>=1.6.0",
+    "numpy>=1.26.0",
+    "Pillow>=10.2.0",
+    "opencv-python-headless>=4.9.0",
+    "PyYAML>=6.0.1",
+    "fonttools>=4.50.0",
+    "pydantic>=2.7.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+mtui-mcp = "mtui_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mtui_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

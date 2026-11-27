@@ -1,0 +1,123 @@
+# =============================================================================
+# Python & Packaging
+# =============================================================================
+__pycache__/
+*.py[codz]
+*$py.class
+*.so
+*.pyd
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Distribution / build artifacts
+build/
+dist/
+wheels/
+pip-wheel-metadata/
+*.egg-info/
+*.egg
+.eggs/
+
+# =============================================================================
+# Testing, Linting & Type Checking
+# =============================================================================
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# =============================================================================
+# Environment Variables, Secrets & Local MCP Configs
+# =============================================================================
+.env
+.env.*
+!.env.example
+
+*.pem
+*.key
+
+# Local MCP / Agent configs (keep *.example.* templates tracked)
+mcp_config.json
+codex_config.toml
+.mcp.json
+*.local.json
+*.local.toml
+!*.example.json
+!*.example.toml
+
+# =============================================================================
+# MTUI-MCP Runtime Caches, Snapshots & Proofreading Outputs
+# =============================================================================
+.mtui_mcp_cache/
+.mtui_mcp_inspect/
+.mtui_mcp_snapshots/
+.yuzumarker_font_cache.json
+.yuzumarker_cache.*.tmp
+manga_translator_work/
+
+# Local backups & audit_and_compare.py scratch outputs
+# (Note: .agents/skills/ is intentionally tracked)
+backups/
+audit_out/
+before_result/
+verify_crops/
+comparisons/
+qa_before.json
+qa_after.json
+bubble_centers.json
+
+# =============================================================================
+# Temporary, Backup & Log Files
+# =============================================================================
+tmp/
+temp/
+.tmp/
+scratch/
+*.tmp
+*.temp
+*.log
+*.bak
+*.orig
+*.rej
+*~
+
+# =============================================================================
+# IDEs, Editors & OS Metadata
+# =============================================================================
+.vscode/
+.idea/
+*.sublime-workspace
+*.sublime-project
+*.swp
+*.swo
+*.swn
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+
+# macOS & Linux
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.directory
+.Trash-*
+

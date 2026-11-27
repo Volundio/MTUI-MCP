@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy the 'mtui-mcp' entry into your Antigravity / Claude Desktop / Cursor mcpServers config.",
+  "mcpServers": {
+    "mtui-mcp": {
+      "command": "D:/Antigravity/MTUI-MCP/.venv/Scripts/mtui-mcp.exe",
+      "args": [
+        "--mtui-root",
+        "D:/Github_Open/manga-translator-ui"
+      ],
+      "env": {
+        "MTUI_ROOT": "D:/Github_Open/manga-translator-ui",
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+# Codex (~/.codex/config.toml) configuration snippet for MTUI-MCP
+
+[mcp_servers.mtui-mcp]
+command = "D:/Antigravity/MTUI-MCP/.venv/Scripts/mtui-mcp.exe"
+args = ["--mtui-root", "D:/Github_Open/manga-translator-ui"]
+startup_timeout_sec = 30
+tool_timeout_sec = 300
+
+[mcp_servers.mtui-mcp.env]
+MTUI_ROOT = "D:/Github_Open/manga-translator-ui"
+PYTHONUTF8 = "1"
