@@ -28,7 +28,35 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+_WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+_ATOMIC_REPLACE_RETRY_DELAYS = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
+
+
+def _atomic_replace_file(
+    src: str,
+    dst: str,
+    *,
+    retry_delays: tuple[float, ...] = _ATOMIC_REPLACE_RETRY_DELAYS,
+) -> None:
+    """Atomically replace `dst` with `src`, retrying transient Windows access/sharing locks (`WinError 5`/`32`)."""
+    for delay in (*retry_delays, None):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            is_transient_windows_lock = os.name == "nt" and (
+                isinstance(exc, PermissionError)
+                or winerror in _WINDOWS_TRANSIENT_REPLACE_WINERRORS
+            )
+            if not is_transient_windows_lock or delay is None:
+                raise
+            time.sleep(delay)
+
+
 def _setup_environment(mtui_root: str) -> None:
+    os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    os.environ.setdefault("QT_IMAGEIO_MAXALLOC", "1024")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("TQDM_DISABLE", "1")
     font_dir = os.path.join(mtui_root, "fonts")
@@ -60,6 +88,12 @@ class EngineRuntime:
         with self.lock:
             if self._initialized:
                 return
+            # Load PyTorch before PyQt6 to prevent Windows DLL search-path collision (`c10.dll`, pytorch#166628)
+            try:
+                import torch  # noqa: F401
+            except ImportError:
+                pass
+
             from manga_translator.rendering.text_render._fonts import (
                 _ensure_qt_runtime,
                 _register_project_fonts,
@@ -139,7 +173,7 @@ class EngineRuntime:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(mapping, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, map_file)
+            _atomic_replace_file(tmp, map_file)
             tmp = ""
         finally:
             if tmp and os.path.exists(tmp):
@@ -149,9 +183,14 @@ class EngineRuntime:
                     pass
 
     @staticmethod
-    def _persist_last_export_dir(json_path: str, export_dir: str) -> None:
+    def _persist_last_export_dir(
+        json_path: str,
+        export_dir: str,
+        output_path: Optional[str] = None,
+    ) -> None:
         if not json_path or not os.path.isfile(json_path):
             return
+        tmp = ""
         try:
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -159,9 +198,15 @@ class EngineRuntime:
                 return
             changed = False
             norm_dir = os.path.normpath(export_dir)
+            norm_out = os.path.normpath(output_path) if output_path else None
             for k, val in data.items():
-                if isinstance(val, dict) and val.get("last_export_dir") != norm_dir:
+                if not isinstance(val, dict):
+                    continue
+                if val.get("last_export_dir") != norm_dir:
                     val["last_export_dir"] = norm_dir
+                    changed = True
+                if norm_out and val.get("last_output_path") != norm_out:
+                    val["last_output_path"] = norm_out
                     changed = True
             if changed:
                 fd, tmp = tempfile.mkstemp(
@@ -171,9 +216,16 @@ class EngineRuntime:
                 )
                 with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                     json.dump(data, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, json_path)
+                _atomic_replace_file(tmp, json_path)
+                tmp = ""
         except Exception:
             pass
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     def render_page(self, params: dict[str, Any]) -> dict[str, Any]:
         """Render a page using manga-translator-ui's exact ExportService + Qt6 offscreen engine."""
@@ -200,14 +252,17 @@ class EngineRuntime:
             json_path = os.path.abspath(params["json_path"])
             force_backend_inpaint = bool(params.get("force_backend_inpaint", False))
             export_psd = bool(params.get("export_psd", False))
+            psd_script_only = bool(params.get("psd_script_only", False))
             inpainter_override = params.get("inpainter")
             render_overrides = params.get("render_overrides") or {}
 
             config = self._get_config_dict()
             if inpainter_override:
                 config.setdefault("inpainter", {})["inpainter"] = str(inpainter_override)
-            if export_psd:
+            if export_psd or psd_script_only:
                 config.setdefault("cli", {})["export_editable_psd"] = True
+            if psd_script_only:
+                config.setdefault("cli", {})["psd_script_only"] = True
             render_cfg = config.setdefault("render", {})
             for rk, rv in render_overrides.items():
                 render_cfg[rk] = rv
@@ -237,10 +292,19 @@ class EngineRuntime:
             # Build enhanced regions just like EditorControllerExportService._build_enhanced_regions
             render_param_svc = get_render_parameter_service()
             render_param_svc.clear_cache()
+            quad_fn = getattr(EditorControllerExportService, "_perspective_quad_world", None)
             enhanced_regions: list[dict[str, Any]] = []
             for idx, reg in enumerate(regions):
                 rc = copy.deepcopy(reg)
-                EditorControllerExportService.apply_white_frame_center(rc)
+                quad_world = quad_fn(rc) if callable(quad_fn) else None
+                if quad_world is not None:
+                    rc["perspective_quad"] = quad_world
+                    rc["center"] = [
+                        float(np.mean([p[0] for p in quad_world])),
+                        float(np.mean([p[1] for p in quad_world])),
+                    ]
+                else:
+                    EditorControllerExportService.apply_white_frame_center(rc)
                 rc.update(render_param_svc.export_parameters_for_backend(idx, rc))
                 rc["disable_auto_wrap"] = True
                 rc["semantic_linebreak"] = False
@@ -309,14 +373,19 @@ class EngineRuntime:
 
             if not bool(params.get("proof_only", False)):
                 self._update_translation_map(output_path, source_path)
-                self._persist_last_export_dir(json_path, os.path.dirname(output_path))
+                self._persist_last_export_dir(
+                    json_path,
+                    os.path.dirname(output_path),
+                    output_path=output_path,
+                )
 
             return {
                 "status": "ok",
                 "output_path": output_path,
                 "export_base_kind": export_base.kind,
                 "region_count": len(enhanced_regions),
-                "export_psd": export_psd,
+                "export_psd": bool(export_psd or psd_script_only),
+                "psd_script_only": bool(config.get("cli", {}).get("psd_script_only", False)),
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
             }
 
@@ -364,18 +433,40 @@ class EngineRuntime:
             inp_cfg_dict = cfg.get("inpainter") or {}
             cli_cfg_dict = cfg.get("cli") or {}
 
-            inp_name = str(params.get("inpainter") or inp_cfg_dict.get("inpainter") or "lama_large")
+            raw_inp = params.get("inpainter") or inp_cfg_dict.get("inpainter") or "lama_large"
+            inp_name = str(getattr(raw_inp, "value", raw_inp)).strip()
+            if "." in inp_name:
+                inp_name = inp_name.split(".", 1)[1]
             try:
                 inpainter_enum = Inpainter(inp_name)
             except ValueError:
-                inpainter_enum = Inpainter.lama_large
+                try:
+                    inpainter_enum = Inpainter[inp_name]
+                except KeyError:
+                    inpainter_enum = Inpainter.lama_large
 
             inp_config = InpainterConfig()
-            prec_str = str(inp_cfg_dict.get("inpainting_precision") or "fp32")
+            prec_str = str(inp_cfg_dict.get("inpainting_precision") or "fp32").strip()
+            if "." in prec_str:
+                prec_str = prec_str.split(".", 1)[1]
             try:
                 inp_config.inpainting_precision = InpaintPrecision(prec_str)
             except ValueError:
-                pass
+                if hasattr(InpaintPrecision, prec_str):
+                    inp_config.inpainting_precision = InpaintPrecision[prec_str]
+            if hasattr(inp_config, "force_use_torch_inpainting"):
+                inp_config.force_use_torch_inpainting = bool(
+                    inp_cfg_dict.get("force_use_torch_inpainting", False)
+                )
+            raw_blur = (
+                params.get("blur_radius")
+                if params.get("blur_radius") is not None
+                else inp_cfg_dict.get("blur_radius", 0)
+            )
+            clamped_blur = max(0, min(200, int(raw_blur or 0)))
+            if hasattr(inp_config, "blur_radius"):
+                inp_config.blur_radius = clamped_blur
+
             inpaint_size = int(params.get("inpainting_size") or inp_cfg_dict.get("inpainting_size") or 2048)
             use_gpu = bool(cli_cfg_dict.get("use_gpu", True)) and torch.cuda.is_available()
             device = "cuda" if use_gpu else "cpu"
@@ -397,7 +488,12 @@ class EngineRuntime:
                 finally:
                     loop.close()
 
-            has_prev = os.path.isfile(inpainted_path) and not full_reinpaint
+            blur_enum = getattr(Inpainter, "blur", None)
+            is_blur_inpainter = (
+                (blur_enum is not None and inpainter_enum == blur_enum)
+                or str(getattr(inpainter_enum, "value", inpainter_enum)).lower() == "blur"
+            )
+            has_prev = os.path.isfile(inpainted_path) and not full_reinpaint and not is_blur_inpainter
             prev_rgb: Optional[np.ndarray] = None
             if has_prev:
                 with Image.open(inpainted_path) as pim:
@@ -442,6 +538,7 @@ class EngineRuntime:
                 "status": "ok",
                 "inpainted_path": inpainted_path,
                 "inpainter": inpainter_enum.value,
+                "blur_radius": clamped_blur,
                 "device": device,
                 "crop_box_xyxy": crop_box_used,
                 "elapsed_sec": round(time.perf_counter() - t0, 3),
@@ -457,12 +554,13 @@ class EngineRuntime:
             import numpy as np
             from manga_translator.utils import Quadrilateral
             from PIL import Image
-            from services import get_ocr_service, get_translation_service
+            from services import get_config_service, get_ocr_service, get_translation_service
 
             display_base_path = os.path.abspath(params["display_base_path"])
             json_path = params.get("json_path")
             run_ocr = bool(params.get("run_ocr", True))
             run_translate = bool(params.get("run_translate", False))
+            ocr_override = params.get("ocr")
             translator_name = params.get("translator")
             target_lang = params.get("target_lang")
             region_indices = params.get("region_indices") or []
@@ -472,6 +570,7 @@ class EngineRuntime:
             with Image.open(display_base_path) as im:
                 pil_img = im.convert("RGB")
                 img_rgb = np.array(pil_img, dtype=np.uint8, copy=True)
+            im_h, im_w = img_rgb.shape[:2]
 
             raw_json = None
             regions_list: list[dict[str, Any]] = []
@@ -485,19 +584,52 @@ class EngineRuntime:
             for r_idx in region_indices:
                 idx = int(r_idx)
                 if 0 <= idx < len(regions_list):
-                    lines = regions_list[idx].get("lines") or []
-                    pts_all = [pt for poly in lines for pt in poly]
-                    xs = [float(p[0]) for p in pts_all]
-                    ys = [float(p[1]) for p in pts_all]
+                    reg = regions_list[idx]
+                    lines = reg.get("lines") or []
+                    pts_all = [
+                        (float(pt[0]), float(pt[1]))
+                        for poly in lines
+                        for pt in poly
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                    ]
+                    if not pts_all:
+                        continue
+                    ang = float(reg.get("angle", 0.0) or 0.0)
+                    if abs(ang) > 1e-6:
+                        raw_center = reg.get("center")
+                        if isinstance(raw_center, (list, tuple)) and len(raw_center) >= 2:
+                            rcx, rcy = float(raw_center[0]), float(raw_center[1])
+                        else:
+                            raw_xs = [p[0] for p in pts_all]
+                            raw_ys = [p[1] for p in pts_all]
+                            rcx = (min(raw_xs) + max(raw_xs)) / 2.0
+                            rcy = (min(raw_ys) + max(raw_ys)) / 2.0
+                        rad = math.radians(ang)
+                        ca, sa = math.cos(rad), math.sin(rad)
+                        world_pts = [
+                            (
+                                rcx + (px - rcx) * ca - (py - rcy) * sa,
+                                rcy + (px - rcx) * sa + (py - rcy) * ca,
+                            )
+                            for px, py in pts_all
+                        ]
+                    else:
+                        world_pts = pts_all
+                    xs = [max(0.0, min(float(im_w), p[0])) for p in world_pts]
+                    ys = [max(0.0, min(float(im_h), p[1])) for p in world_pts]
+                    x1 = min(xs)
+                    y1 = min(ys)
+                    x2 = max(x1 + 1.0, max(xs))
+                    y2 = max(y1 + 1.0, max(ys))
                     box_pts = np.array(
-                        [[min(xs), min(ys)], [max(xs), min(ys)], [max(xs), max(ys)], [min(xs), max(ys)]],
+                        [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
                         dtype=np.float32,
                     )
                     items_to_process.append(
                         {
                             "region_index": idx,
                             "pts": box_pts,
-                            "text": str(regions_list[idx].get("text", "")),
+                            "text": str(reg.get("text", "")),
                         }
                     )
 
@@ -509,13 +641,53 @@ class EngineRuntime:
             if not items_to_process:
                 return {"status": "ok", "results": [], "elapsed_sec": 0.0}
 
+            cfg_svc = get_config_service()
+            runtime_cfg = None
+            if cfg_svc is not None:
+                try:
+                    cfg_svc._load_configs_with_priority()
+                except Exception:
+                    pass
+                runtime_cfg = cfg_svc.get_config()
+
             loop = asyncio.new_event_loop()
             try:
                 if run_ocr:
+                    from manga_translator.config import Ocr
+                    from manga_translator.ocr import dispatch as dispatch_ocr
+
                     ocr_svc = get_ocr_service()
                     ocr_cfg = ocr_svc._get_current_config()
+
+                    def _parse_ocr_choice(raw_val: Any, *, strict: bool) -> Optional[Any]:
+                        if raw_val is None:
+                            return None
+                        if isinstance(raw_val, Ocr):
+                            return raw_val
+                        s = str(getattr(raw_val, "value", raw_val)).strip()
+                        if not s:
+                            return None
+                        if "." in s:
+                            s = s.split(".", 1)[1]
+                        try:
+                            return Ocr(s)
+                        except ValueError:
+                            if hasattr(Ocr, s):
+                                return Ocr[s]
+                        if strict:
+                            raise ValueError(f"Unsupported OCR model: {raw_val!r}")
+                        return None
+
+                    explicit_ocr = _parse_ocr_choice(ocr_override, strict=True)
+                    if explicit_ocr is not None:
+                        ocr_cfg.ocr = explicit_ocr
+                    else:
+                        editor_ocr_raw = getattr(getattr(runtime_cfg, "app", None), "editor_ocr", None)
+                        editor_ocr_enum = _parse_ocr_choice(editor_ocr_raw, strict=False)
+                        if editor_ocr_enum is not None:
+                            ocr_cfg.ocr = editor_ocr_enum
+
                     loop.run_until_complete(ocr_svc.prepare_model(ocr_cfg.ocr))
-                    from manga_translator.ocr import dispatch as dispatch_ocr
 
                     quads = [Quadrilateral(pts=it["pts"], text="", prob=1.0) for it in items_to_process]
                     ocr_out = loop.run_until_complete(
@@ -526,6 +698,7 @@ class EngineRuntime:
                             ocr_cfg,
                             ocr_svc.device,
                             False,
+                            runtime_config=runtime_cfg,
                         )
                     )
                     for it, q_res in zip(items_to_process, ocr_out):
@@ -537,8 +710,18 @@ class EngineRuntime:
                     from manga_translator.config import Translator
 
                     tr_enum = None
-                    if translator_name and hasattr(Translator, str(translator_name)):
-                        tr_enum = Translator[str(translator_name)]
+                    if translator_name:
+                        tr_str = str(getattr(translator_name, "value", translator_name)).strip()
+                        if "." in tr_str:
+                            tr_str = tr_str.split(".", 1)[1]
+                        if tr_str:
+                            try:
+                                tr_enum = Translator(tr_str)
+                            except ValueError:
+                                if hasattr(Translator, tr_str):
+                                    tr_enum = Translator[tr_str]
+                                else:
+                                    raise ValueError(f"Unsupported translator: {translator_name!r}")
                     texts_in = [it["text"] for it in items_to_process]
                     tr_results = loop.run_until_complete(
                         trans_svc.translate_text_batch(
@@ -589,9 +772,17 @@ class EngineRuntime:
                     suffix=".tmp",
                     dir=os.path.dirname(json_path),
                 )
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-                    json.dump(raw_json, f, ensure_ascii=False, indent=2)
-                os.replace(tmp, json_path)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                        json.dump(raw_json, f, ensure_ascii=False, indent=2)
+                    _atomic_replace_file(tmp, json_path)
+                    tmp = ""
+                finally:
+                    if tmp and os.path.exists(tmp):
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
 
             return {
                 "status": "ok",
@@ -629,6 +820,31 @@ class EngineRuntime:
                         loop.close()
             except Exception:
                 pass
+
+            if self._initialized:
+                try:
+                    from services import get_ocr_service
+
+                    ocr_svc = get_ocr_service()
+                    if ocr_svc is not None:
+                        unload_cur = getattr(ocr_svc, "unload_current_model", None)
+                        cur_ocr = getattr(ocr_svc, "current_prepared_ocr", None)
+                        if callable(unload_cur):
+                            loop = asyncio.new_event_loop()
+                            try:
+                                res = unload_cur()
+                                if asyncio.iscoroutine(res):
+                                    loop.run_until_complete(res)
+                            finally:
+                                loop.close()
+                            if cur_ocr is not None:
+                                unloaded.append(f"ocr_service:{getattr(cur_ocr, 'value', cur_ocr)}")
+                        ocr_svc.model_prepared = False
+                        ocr_svc.current_prepared_ocr = None
+                        if getattr(ocr_svc, "_yolo_detector", None) is not None:
+                            ocr_svc._yolo_detector = None
+                except Exception:
+                    pass
 
             try:
                 from manga_translator import ocr as mt_ocr
@@ -691,8 +907,22 @@ class EngineRuntime:
             cmd.append("--overwrite")
         if params.get("use_gpu") is True:
             cmd.append("--use-gpu")
+        if params.get("disable_onnx_gpu") is True:
+            cmd.append("--disable-onnx-gpu")
         if params.get("output_format"):
             cmd.extend(["--format", str(params["output_format"])])
+        if params.get("batch_size") is not None:
+            cmd.extend(["--batch-size", str(int(params["batch_size"]))])
+        if params.get("attempts") is not None:
+            cmd.extend(["--attempts", str(int(params["attempts"]))])
+        if bool(params.get("subprocess") or params.get("use_subprocess")):
+            cmd.append("--subprocess")
+        if params.get("memory_limit") is not None:
+            cmd.extend(["--memory-limit", str(int(params["memory_limit"]))])
+        if params.get("memory_percent") is not None:
+            cmd.extend(["--memory-percent", str(int(round(float(params["memory_percent"]))))])
+        if params.get("batch_per_restart") is not None:
+            cmd.extend(["--batch-per-restart", str(int(params["batch_per_restart"]))])
 
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
@@ -733,6 +963,7 @@ class EngineRuntime:
 
         from mtui_mcp.font_detector import (
             CACHE_VERSION,
+            CLEAN_STRIP_RE,
             FAMILY_NAMES,
             FONT_COUNT,
             INPUT_SIZE,
@@ -896,6 +1127,7 @@ class EngineRuntime:
                         top_i_np = top_i.cpu().numpy()
 
                     page_recs: list[dict[str, Any]] = []
+                    meta_by_ridx: dict[int, tuple[list[float], str]] = {}
                     for k, (ridx, reg, bbox, cent) in enumerate(valid_meta):
                         scanned_regions += 1
                         fp = {FAMILY_NAMES[j]: round(float(f_probs[k, j]), 4) for j in range(len(FAMILY_NAMES))}
@@ -910,7 +1142,8 @@ class EngineRuntime:
                             for j in range(5)
                         ]
                         src_txt = str(reg.get("text") or "").strip()
-                        src_clean = re.sub(r"[\s…‥・！？!?、。,.「」『』（）()【】―─ー]+", "", src_txt)
+                        src_clean = CLEAN_STRIP_RE.sub("", src_txt)
+                        meta_by_ridx[ridx] = (bbox, src_txt)
                         page_recs.append(
                             {
                                 "ridx": ridx,
@@ -927,6 +1160,7 @@ class EngineRuntime:
                         )
 
                     # Same-panel short-box neighbor propagation (`<=2` clean chars & low top1_prob `<0.35` within `195px`)
+                    page_wh_cur = (int(rgb.shape[1]), int(rgb.shape[0]))
                     for rec in page_recs:
                         t1_p = float(rec["top_fonts"][0]["prob"]) if rec["top_fonts"] else 0.0
                         if rec["n_clean_chars"] <= 2 and rec["pred_conf"] < 0.48 and t1_p < 0.35:
@@ -947,7 +1181,13 @@ class EngineRuntime:
                                 rec["neighbor_source_ridx"] = best_nb["ridx"]
                                 rec["neighbor_dist"] = round(best_dist, 1)
 
-                        rec_ff, rec_b, _ = recommend_mtui_font_for_prediction(rec)
+                        rec_bbox, rec_src_txt = meta_by_ridx[rec["ridx"]]
+                        rec_ff, rec_b, _ = recommend_mtui_font_for_prediction(
+                            rec,
+                            bbox_wh=(max(1.0, rec_bbox[2] - rec_bbox[0]), max(1.0, rec_bbox[3] - rec_bbox[1])),
+                            source_text=rec_src_txt,
+                            page_wh=page_wh_cur,
+                        )
                         rec["recommended_font_family"] = rec_ff
                         rec["recommended_bold"] = rec_b
 

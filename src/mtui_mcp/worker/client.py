@@ -52,7 +52,7 @@ class MtuiWorkerClient:
         if not settings.is_engine_available or settings.mtui_root is None or settings.mtui_python is None:
             raise RuntimeError(
                 "manga-translator-ui runtime is not configured or its Python environment was not found. "
-                "Set MTUI_ROOT environment variable or call mtui_configure_runtime(mtui_root=...)."
+                "Set MTUI_ROOT environment variable or call mtui_status(mtui_root=...)."
             )
 
         with self._lock:
@@ -70,6 +70,8 @@ class MtuiWorkerClient:
             env["PYTHONUTF8"] = "1"
             env["TQDM_DISABLE"] = "1"
             env["QT_QPA_PLATFORM"] = "offscreen"
+            env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+            env.setdefault("QT_IMAGEIO_MAXALLOC", "1024")
 
             creationflags = 0
             if sys.platform == "win32":

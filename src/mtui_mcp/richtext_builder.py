@@ -12,7 +12,8 @@ Fully adheres to `manga_translator/rendering/rich_text.py` and
   `bold`, `italic`, `underline`, `strikethrough`, `color`, `scale`,
   `fontSize`, `fontFamily`, `stroke` (`{color, width}`),
   `outerStroke` (`{color, width}`), `glow` (`{color, blur}`),
-  `emphasis`, `noTcy`, `verticalAdvance` (`"half"` | `"full"`),
+  `blur`, `blurAngle`, `blurRadial`, `blurMotion`, `blurMotionDistance`,
+  `rubyInherit`, `emphasis`, `noTcy`, `verticalAdvance` (`"half"` | `"full"`),
   `kerning`, `preKerning`, `lineKerning`, `nextKerning`,
   `transform` (`{offsetX, offsetY, rotation, mirrorX, mirrorY, scaleX, scaleY}`).
 """
@@ -26,8 +27,6 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Optional
-
-import yaml
 
 RICH_TEXT_FORMAT = "richtext.v1"
 _BR_RE = re.compile(r"(?:\[BR\]|<br\s*/?>|【BR】|\r\n|\r|\n)", re.IGNORECASE)
@@ -46,6 +45,7 @@ def strip_rotation_from_style(style: Optional[dict[str, Any]]) -> dict[str, Any]
             out.pop("transform", None)
     return validate_and_normalize_style(out)
 
+
 ALLOWED_STYLE_KEYS = {
     "bold",
     "italic",
@@ -58,6 +58,12 @@ ALLOWED_STYLE_KEYS = {
     "stroke",
     "outerStroke",
     "glow",
+    "blur",
+    "blurAngle",
+    "blurRadial",
+    "blurMotion",
+    "blurMotionDistance",
+    "rubyInherit",
     "emphasis",
     "noTcy",
     "verticalAdvance",
@@ -76,6 +82,28 @@ ALLOWED_TRANSFORM_KEYS = {
     "mirrorY",
     "scaleX",
     "scaleY",
+}
+
+STYLE_ALIAS_MAP = {
+    "font_size": "fontSize",
+    "font_family": "fontFamily",
+    "outer_stroke": "outerStroke",
+    "no_tcy": "noTcy",
+    "vertical_advance": "verticalAdvance",
+    "pre_kerning": "preKerning",
+    "line_kerning": "lineKerning",
+    "next_kerning": "nextKerning",
+    "blur_angle": "blurAngle",
+    "blur_radial": "blurRadial",
+    "blur_motion": "blurMotion",
+    "blur_motion_distance": "blurMotionDistance",
+    "ruby_inherit": "rubyInherit",
+    "offset_x": "offsetX",
+    "offset_y": "offsetY",
+    "mirror_x": "mirrorX",
+    "mirror_y": "mirrorY",
+    "scale_x": "scaleX",
+    "scale_y": "scaleY",
 }
 
 
@@ -130,28 +158,10 @@ def validate_and_normalize_style(raw_style: Optional[dict[str, Any]]) -> dict[st
     if not isinstance(raw_style, dict):
         raise TypeError("Rich text style must be a dict")
 
-    # Accept convenient snake_case aliases from Agent inputs and normalize to strict camelCase
-    alias_map = {
-        "font_size": "fontSize",
-        "font_family": "fontFamily",
-        "outer_stroke": "outerStroke",
-        "no_tcy": "noTcy",
-        "vertical_advance": "verticalAdvance",
-        "pre_kerning": "preKerning",
-        "line_kerning": "lineKerning",
-        "next_kerning": "nextKerning",
-        "offset_x": "offsetX",
-        "offset_y": "offsetY",
-        "mirror_x": "mirrorX",
-        "mirror_y": "mirrorY",
-        "scale_x": "scaleX",
-        "scale_y": "scaleY",
-    }
-
     s: dict[str, Any] = {}
     transform_extra: dict[str, Any] = {}
     for key, val in raw_style.items():
-        mapped = alias_map.get(key, key)
+        mapped = STYLE_ALIAS_MAP.get(key, key)
         if mapped in ALLOWED_TRANSFORM_KEYS and mapped not in ALLOWED_STYLE_KEYS:
             transform_extra[mapped] = val
         elif mapped in ALLOWED_STYLE_KEYS:
@@ -216,6 +226,37 @@ def validate_and_normalize_style(raw_style: Optional[dict[str, Any]]) -> dict[st
         if glow_out:
             out["glow"] = glow_out
 
+    if s.get("blur") is not None:
+        blur_val = float(s["blur"])
+        if not math.isfinite(blur_val):
+            raise ValueError("blur must be finite")
+        blur_clamped = min(max(0.0, blur_val), 1.0)
+        if blur_clamped > 0.0:
+            out["blur"] = blur_clamped
+
+    if s.get("blurAngle") is not None:
+        ba_val = float(s["blurAngle"])
+        if not math.isfinite(ba_val):
+            raise ValueError("blurAngle must be finite")
+        out["blurAngle"] = ba_val % 360.0
+
+    if bool(s.get("blurRadial", False)):
+        out["blurRadial"] = True
+    if bool(s.get("blurMotion", False)):
+        out["blurMotion"] = True
+
+    if s.get("blurMotionDistance") is not None:
+        bmd_val = float(s["blurMotionDistance"])
+        if not math.isfinite(bmd_val):
+            raise ValueError("blurMotionDistance must be finite")
+        bmd_clamped = min(max(0.0, bmd_val), 500.0)
+        if bmd_clamped > 0.0:
+            out["blurMotionDistance"] = bmd_clamped
+
+    if "rubyInherit" in s and s["rubyInherit"] is not None:
+        if not bool(s["rubyInherit"]):
+            out["rubyInherit"] = False
+
     va = s.get("verticalAdvance")
     if va is not None:
         if va not in ("half", "full"):
@@ -231,7 +272,7 @@ def validate_and_normalize_style(raw_style: Optional[dict[str, Any]]) -> dict[st
 
     raw_transform = dict(s.get("transform") or {})
     for tk, tv in list(raw_transform.items()):
-        mapped_tk = alias_map.get(tk, tk)
+        mapped_tk = STYLE_ALIAS_MAP.get(tk, tk)
         if mapped_tk != tk:
             raw_transform.pop(tk)
             raw_transform[mapped_tk] = tv
@@ -261,6 +302,69 @@ def validate_and_normalize_style(raw_style: Optional[dict[str, Any]]) -> dict[st
             out["transform"] = tf_out
 
     return out
+
+
+def _merge_raw_style_patch(
+    existing_style: Optional[dict[str, Any]],
+    raw_patch: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge a raw style patch onto an existing style before default-stripping normalization.
+
+    Mirrors ``desktop_qt_ui/editor/rich_text_editing.py:_merge_style`` so explicit resets
+    (e.g. ``rubyInherit=True``, ``blur=0.0``, ``blurAngle=None``, ``bold=False``, ``scale=1.0``)
+    cleanly clear prior non-default cell styles before ``validate_and_normalize_style`` runs.
+    """
+    merged = validate_and_normalize_style(existing_style)
+    if not raw_patch:
+        return merged
+    if not isinstance(raw_patch, dict):
+        raise TypeError("Rich text style must be a dict")
+
+    tf_extra: dict[str, Any] = {}
+    for key, val in raw_patch.items():
+        mapped = STYLE_ALIAS_MAP.get(key, key)
+        if mapped in ALLOWED_TRANSFORM_KEYS and mapped not in ALLOWED_STYLE_KEYS:
+            tf_extra[mapped] = val
+        elif mapped in ALLOWED_STYLE_KEYS:
+            if mapped in ("stroke", "outerStroke", "glow", "transform"):
+                if val is None:
+                    merged.pop(mapped, None)
+                    continue
+                if not isinstance(val, dict):
+                    raise TypeError(f"{mapped} style must be a dict or None")
+                nested = copy.deepcopy(merged.get(mapped)) if isinstance(merged.get(mapped), dict) else {}
+                for nk, nv in val.items():
+                    mapped_nk = STYLE_ALIAS_MAP.get(nk, nk) if mapped == "transform" else nk
+                    if mapped == "transform" and mapped_nk not in ALLOWED_TRANSFORM_KEYS:
+                        raise ValueError(f"Unknown transform keys: {[nk]}")
+                    if nv is None:
+                        nested.pop(mapped_nk, None)
+                    else:
+                        nested[mapped_nk] = nv
+                if nested:
+                    merged[mapped] = nested
+                else:
+                    merged.pop(mapped, None)
+            elif val is None:
+                merged.pop(mapped, None)
+            else:
+                merged[mapped] = val
+        else:
+            raise ValueError(f"Unknown richtext.v1 style field: {key!r}")
+
+    if tf_extra:
+        nested_tf = copy.deepcopy(merged.get("transform")) if isinstance(merged.get("transform"), dict) else {}
+        for tk, tv in tf_extra.items():
+            if tv is None:
+                nested_tf.pop(tk, None)
+            else:
+                nested_tf[tk] = tv
+        if nested_tf:
+            merged["transform"] = nested_tf
+        else:
+            merged.pop("transform", None)
+
+    return validate_and_normalize_style(merged)
 
 
 def is_rich_text_document(value: Any) -> bool:
@@ -298,10 +402,20 @@ def _flatten_document(doc: dict[str, Any]) -> list[_CharCell]:
                 continue
             itype = inline.get("type", "text")
             if itype == "ruby":
+                norm_ruby_text = [
+                    {
+                        "type": "text",
+                        "text": str(r.get("text", "")),
+                        "style": validate_and_normalize_style(r.get("style")),
+                    }
+                    for r in inline.get("text", [])
+                    if isinstance(r, dict)
+                ]
+                norm_inline = {"type": "ruby", "base": [], "text": norm_ruby_text}
                 for run in inline.get("base", []):
                     st = validate_and_normalize_style(run.get("style")) if isinstance(run, dict) else {}
                     for ch in str(run.get("text", "")):
-                        cells.append(_CharCell(ch, st, inline))
+                        cells.append(_CharCell(ch, st, norm_inline))
             elif itype == "tcy":
                 for run in inline.get("content", []):
                     st = validate_and_normalize_style(run.get("style")) if isinstance(run, dict) else {}
@@ -579,6 +693,19 @@ def apply_missing_glyph_inline_fallbacks(region: dict[str, Any], char_to_fallbac
     return True
 
 
+def region_max_richtext_blur(region: dict[str, Any]) -> float:
+    """Return the maximum ``richtext.v1`` inline ``blur`` (``0.0..1.0``) across all runs in ``region``."""
+    rich = region.get("translation_rich")
+    if not is_rich_text_document(rich):
+        return 0.0
+    max_b = 0.0
+    for cell in _flatten_document(rich):
+        b = cell.style.get("blur")
+        if isinstance(b, (int, float)) and float(b) > max_b:
+            max_b = float(b)
+    return max_b
+
+
 def apply_span_styles_to_region(
     region: dict[str, Any],
     *,
@@ -596,13 +723,15 @@ def apply_span_styles_to_region(
     cells = _flatten_document(base_doc)
     full_text = "".join(c.char for c in cells)
 
-    if whole_style:
-        norm_whole = validate_and_normalize_style(whole_style)
-        for cell in cells:
-            if cell.char != "\n":
-                merged = copy.deepcopy(cell.style)
-                merged.update(copy.deepcopy(norm_whole))
-                cell.style = validate_and_normalize_style(merged)
+    if whole_style is not None:
+        if not isinstance(whole_style, dict):
+            raise TypeError("Rich text style must be a dict")
+        if whole_style:
+            # Validate upfront even on empty text
+            _merge_raw_style_patch({}, whole_style)
+            for cell in cells:
+                if cell.char != "\n":
+                    cell.style = _merge_raw_style_patch(cell.style, whole_style)
 
     for span_spec in spans or []:
         if not isinstance(span_spec, dict):
@@ -614,9 +743,18 @@ def apply_span_styles_to_region(
         end_idx = spec.pop("end", None)
         occurrence = spec.pop("occurrence", None)  # Optional 0-based match index; None = all matches
         ruby_text = spec.pop("ruby", None)
-        ruby_style = validate_and_normalize_style(spec.pop("ruby_style", None))
+        raw_ruby_style = spec.pop("ruby_style", None)
+        ruby_style = validate_and_normalize_style(raw_ruby_style)
+        ruby_inherit_flag = spec.pop("ruby_inherit", None)
         tcy_flag = spec.pop("tcy", None)
-        style_dict = validate_and_normalize_style(spec.pop("style", None) or spec)
+        raw_style_sub = spec.pop("style", None)
+        raw_patch = raw_style_sub if raw_style_sub is not None else spec
+        if raw_patch:
+            _merge_raw_style_patch({}, raw_patch)
+
+        explicit_ruby_inherit_in_patch = isinstance(raw_patch, dict) and (
+            "rubyInherit" in raw_patch or "ruby_inherit" in raw_patch
+        )
 
         ranges: list[tuple[int, int]] = []
         if start_idx is not None and end_idx is not None:
@@ -670,15 +808,26 @@ def apply_span_styles_to_region(
                     new_node = {"type": "tcy", "content": []}
 
                 for k in range(seg_start, seg_end):
-                    if style_dict:
-                        merged = copy.deepcopy(cells[k].style)
-                        merged.update(copy.deepcopy(style_dict))
-                        cells[k].style = validate_and_normalize_style(merged)
+                    if raw_patch:
+                        cells[k].style = _merge_raw_style_patch(cells[k].style, raw_patch)
+                    if ruby_inherit_flag is not None:
+                        cells[k].style = _merge_raw_style_patch(
+                            cells[k].style,
+                            {"rubyInherit": bool(ruby_inherit_flag)},
+                        )
+                    elif ruby_style and not explicit_ruby_inherit_in_patch:
+                        # Upstream ruby_text_style_for() ignores ruby[0].style unless base style has rubyInherit=False
+                        cells[k].style = _merge_raw_style_patch(cells[k].style, {"rubyInherit": False})
+
                     if ruby_text is not None or tcy_flag is not None:
                         if tcy_flag is False or ruby_text == "":
                             cells[k].node = None
                         else:
                             cells[k].node = new_node
+                    elif raw_ruby_style is not None and isinstance(cells[k].node, dict) and cells[k].node.get("type") == "ruby":
+                        for r_run in cells[k].node.get("text", []):
+                            if isinstance(r_run, dict):
+                                r_run["style"] = _merge_raw_style_patch(r_run.get("style"), raw_ruby_style)
 
                 seg_start = seg_end + 1
 
@@ -724,6 +873,8 @@ def apply_project_richtext_rules(
             ],
         }
     else:
+        import yaml
+
         with open(rules_yaml_path, "r", encoding="utf-8") as f:
             rules_data = yaml.safe_load(f) or {}
 

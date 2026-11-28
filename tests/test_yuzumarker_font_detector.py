@@ -19,6 +19,8 @@ def test_vcb_commercial_font_taxonomy() -> None:
     assert classify_vcb_font_entry({"path": "FOT-ManyoKoinLargeStd-B.otf", "serif": False}) == ("GUYIN", "bold")
     assert classify_vcb_font_entry({"path": "FOT-ComicReggaeStd-B.otf", "serif": False}) == ("POP_CHISEL", "bold")
     assert classify_vcb_font_entry({"path": "A-OTF-TakeStd-Bold.otf", "serif": False}) == ("POP_CHISEL", "bold")
+    assert classify_vcb_font_entry({"path": "DFSoGeiStd-W5.otf", "serif": False}) == ("POP_CHISEL", "regular")
+    assert classify_vcb_font_entry({"path": "DFSoGeiStd-W7.otf", "serif": False}) == ("POP_CHISEL", "bold")
     assert classify_vcb_font_entry({"path": "A-OTF-TakeStd-Light.otf", "serif": False}) == ("KYOKASHO_PEN", "light")
     assert classify_vcb_font_entry({"path": "FOT-ComicMysteryStd-DB.otf", "serif": False}) == ("KYOKASHO_PEN", "bold")
     assert classify_vcb_font_entry({"path": "A-OTF-Reisho101Std-Medium.otf", "serif": False}) == ("REISHO", "regular")
@@ -38,6 +40,8 @@ def test_mtui_font_recommendation_and_classification() -> None:
     assert classify_current_mtui_font("Arphic Tankuin Bold GB") == "GUYIN"
     assert classify_current_mtui_font("LiSu") == "REISHO"
     assert classify_current_mtui_font("FZJianZhi-M23") == "POP_CHISEL"
+    assert classify_current_mtui_font("ZHSRXT2011-GB") == "POP_CHISEL"
+    assert classify_current_mtui_font("ZCOOL QingKe HuangYou") == "POP_CHISEL"
     assert classify_current_mtui_font("FZZhunYuan-M02") == "ROUND_GOTHIC"
     assert classify_current_mtui_font("FZLanTingYuan-B-GBK") == "ROUND_GOTHIC"
     assert classify_current_mtui_font("FZCuSong-B09") == "MINCHO"
@@ -96,6 +100,40 @@ def test_mtui_font_recommendation_and_classification() -> None:
         }
     )
     assert (ff2, b2, acc2) == ("Arphic Tankuin Bold GB", False, {"GUYIN"})
+
+    # DFSoGei (W5/W7) must recommend ZHSRXT2011-GB (bold=False, tightened POP_CHISEL), while ComicReggae keeps FZJianZhi-M23
+    ff_s5, b_s5, acc_s5 = recommend_mtui_font_for_prediction(
+        {
+            "pred_family": "POP_CHISEL",
+            "pred_conf": 1.0,
+            "bold_prob": 0.0,
+            "heavy_prob": 0.0,
+            "top_fonts": [{"font": "DFSoGeiStd-W5.otf", "family": "POP_CHISEL", "prob": 0.75}],
+        }
+    )
+    assert (ff_s5, b_s5, acc_s5) == ("ZHSRXT2011-GB", False, {"POP_CHISEL"})
+
+    ff_s7, b_s7, acc_s7 = recommend_mtui_font_for_prediction(
+        {
+            "pred_family": "POP_CHISEL",
+            "pred_conf": 1.0,
+            "bold_prob": 1.0,
+            "heavy_prob": 0.0,
+            "top_fonts": [{"font": "DFSoGeiStd-W7.otf", "family": "POP_CHISEL", "prob": 0.92}],
+        }
+    )
+    assert (ff_s7, b_s7, acc_s7) == ("ZHSRXT2011-GB", False, {"POP_CHISEL"})
+
+    ff_cr, b_cr, acc_cr = recommend_mtui_font_for_prediction(
+        {
+            "pred_family": "POP_CHISEL",
+            "pred_conf": 1.0,
+            "bold_prob": 1.0,
+            "heavy_prob": 0.0,
+            "top_fonts": [{"font": "FOT-ComicReggaeStd-B.otf", "family": "POP_CHISEL", "prob": 0.98}],
+        }
+    )
+    assert (ff_cr, b_cr, acc_cr) == ("FZJianZhi-M23", False, {"POP_CHISEL"})
 
 
 def test_qa_auditor_yuzumarker_catches_false_songti_and_missed_guyin() -> None:

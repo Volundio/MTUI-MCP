@@ -44,6 +44,40 @@ from .richtext_builder import (
 
 logger = logging.getLogger("mtui_mcp.store")
 
+_WINDOWS_TRANSIENT_REPLACE_WINERRORS = frozenset({5, 32})
+_ATOMIC_REPLACE_RETRY_DELAYS: tuple[float, ...] = (0.02, 0.05, 0.1, 0.15, 0.2, 0.3)
+
+
+def _atomic_replace_with_retry(
+    src: str | os.PathLike[str],
+    dst: str | os.PathLike[str],
+    *,
+    retry_delays: tuple[float, ...] = _ATOMIC_REPLACE_RETRY_DELAYS,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying briefly on Windows access/sharing locks."""
+    for attempt, delay in enumerate((*retry_delays, None)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            is_transient_windows_lock = os.name == "nt" and (
+                isinstance(exc, PermissionError)
+                or winerror in _WINDOWS_TRANSIENT_REPLACE_WINERRORS
+            )
+            if not is_transient_windows_lock or delay is None:
+                raise
+            logger.warning(
+                "Transient lock replacing %s -> %s (attempt %d/%d): %s; retrying in %.2fs",
+                src,
+                dst,
+                attempt + 1,
+                len(retry_delays),
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+
 
 class _NumpySafeEncoder(json.JSONEncoder):
     def default(self, obj: Any) -> Any:
@@ -80,7 +114,7 @@ def save_rgb_image_atomic(arr_rgb: np.ndarray, target_path: Path, quality: int =
         if ext_low in (".jpg", ".jpeg", ".jfif", ".webp", ".avif"):
             save_kwargs["quality"] = max(1, min(100, int(quality)))
         pil_img.save(tmp_path, **save_kwargs)
-        os.replace(tmp_path, target_path)
+        _atomic_replace_with_retry(tmp_path, target_path)
         return target_path
     finally:
         if tmp_path.exists():
@@ -527,7 +561,7 @@ def save_page_json_atomic(
             json.dump(payload, f, indent=2, ensure_ascii=False, cls=_NumpySafeEncoder)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, out_json_path)
+        _atomic_replace_with_retry(tmp_name, out_json_path)
         tmp_name = ""
         return out_json_path
     finally:
@@ -833,6 +867,135 @@ def cleanup_snapshots_for_target(
 # ---------------------------------------------------------------------------
 
 
+def is_perspective_quad(value: Any) -> bool:
+    """Return True if ``value`` is a 4-point ``[[x, y], ...]`` local/world quad with finite coordinates."""
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != 4:
+        return False
+    for pt in value:
+        if not isinstance(pt, (list, tuple, np.ndarray)) or len(pt) < 2:
+            return False
+        try:
+            fx, fy = float(pt[0]), float(pt[1])
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return False
+    return True
+
+
+def _parse_perspective_quad(value: Any) -> list[list[float]]:
+    """Validate and normalize a 4-point ``[[x, y], ...]`` perspective quad."""
+    if not is_perspective_quad(value):
+        raise ValueError(
+            "white_frame_quad_local must be a 4-point [[x1, y1], [x2, y2], [x3, y3], [x4, y4]] list with finite coordinates, or None"
+        )
+    return [[float(pt[0]), float(pt[1])] for pt in value[:4]]
+
+
+def region_has_perspective_quad(region: dict[str, Any]) -> bool:
+    """Return True if ``region`` carries an active 4-point ``white_frame_quad_local`` or ``render_box_quad_local``."""
+    return is_perspective_quad(region.get("white_frame_quad_local")) or is_perspective_quad(
+        region.get("render_box_quad_local")
+    )
+
+
+def region_perspective_quad_world(region: dict[str, Any]) -> Optional[list[list[float]]]:
+    """Project a region's local perspective quad into world coordinates (mirroring ``EditorControllerExportService._perspective_quad_world``)."""
+    if not isinstance(region, dict):
+        return None
+    quad = None
+    if region.get("has_custom_white_frame") and is_perspective_quad(region.get("white_frame_quad_local")):
+        quad = region.get("white_frame_quad_local")
+    elif is_perspective_quad(region.get("render_box_quad_local")):
+        quad = region.get("render_box_quad_local")
+    elif is_perspective_quad(region.get("white_frame_quad_local")):
+        quad = region.get("white_frame_quad_local")
+    if quad is None:
+        return None
+
+    cx, cy = region_center(region)
+    angle = float(region.get("angle") or 0.0)
+    rad = math.radians(angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    return [
+        [
+            cx + float(pt[0]) * cos_a - float(pt[1]) * sin_a,
+            cy + float(pt[0]) * sin_a + float(pt[1]) * cos_a,
+        ]
+        for pt in quad[:4]
+    ]
+
+
+def region_render_world_bbox_xyxy(region: dict[str, Any]) -> list[float]:
+    """Return the union world ``[x1, y1, x2, y2]`` bbox covering OCR ``lines`` AND any perspective quad / custom white frame."""
+    base_bbox = region_bbox_xyxy(region)
+    xs: list[float] = []
+    ys: list[float] = []
+    if base_bbox != [0.0, 0.0, 0.0, 0.0]:
+        xs.extend([base_bbox[0], base_bbox[2]])
+        ys.extend([base_bbox[1], base_bbox[3]])
+
+    quad_world = region_perspective_quad_world(region)
+    if quad_world is not None:
+        for wx, wy in quad_world:
+            xs.append(float(wx))
+            ys.append(float(wy))
+    else:
+        local_rect = None
+        if region.get("has_custom_white_frame") and isinstance(region.get("white_frame_rect_local"), (list, tuple)) and len(region["white_frame_rect_local"]) >= 4:
+            local_rect = region["white_frame_rect_local"]
+        elif isinstance(region.get("render_box_rect_local"), (list, tuple)) and len(region["render_box_rect_local"]) >= 4:
+            local_rect = region["render_box_rect_local"]
+        if local_rect is not None:
+            try:
+                lx1, ly1, lx2, ly2 = (float(v) for v in local_rect[:4])
+                cx, cy = region_center(region)
+                rad = math.radians(float(region.get("angle") or 0.0))
+                cos_a, sin_a = math.cos(rad), math.sin(rad)
+                for lx, ly in ((lx1, ly1), (lx2, ly1), (lx2, ly2), (lx1, ly2)):
+                    xs.append(cx + lx * cos_a - ly * sin_a)
+                    ys.append(cy + lx * sin_a + ly * cos_a)
+            except (TypeError, ValueError):
+                pass
+
+    if not xs or not ys:
+        return [0.0, 0.0, 0.0, 0.0]
+    return [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
+
+
+def scale_region_local_frames_for_font_change(
+    region: dict[str, Any],
+    old_fs: float | int,
+    new_fs: float | int,
+) -> None:
+    """Scale ``white_frame_quad_local`` / ``render_box_quad_local`` around centroid on ``font_size`` change (mirroring ``editor_controller.py:113-155``)."""
+    old_f = float(old_fs or 0)
+    new_f = float(new_fs or 0)
+    if old_f <= 0.0 or new_f <= 0.0 or math.isclose(old_f, new_f):
+        return
+    scale = new_f / old_f
+    for quad_key, bbox_key in (
+        ("white_frame_quad_local", "white_frame_rect_local"),
+        ("render_box_quad_local", "render_box_rect_local"),
+    ):
+        quad = region.get(quad_key)
+        if not is_perspective_quad(quad):
+            continue
+        cent_x = sum(float(pt[0]) for pt in quad[:4]) / 4.0
+        cent_y = sum(float(pt[1]) for pt in quad[:4]) / 4.0
+        scaled = [
+            [
+                cent_x + (float(pt[0]) - cent_x) * scale,
+                cent_y + (float(pt[1]) - cent_y) * scale,
+            ]
+            for pt in quad[:4]
+        ]
+        region[quad_key] = scaled
+        q_xs = [pt[0] for pt in scaled]
+        q_ys = [pt[1] for pt in scaled]
+        region[bbox_key] = [min(q_xs), min(q_ys), max(q_xs), max(q_ys)]
+
+
 def region_bbox_xyxy(region: dict[str, Any]) -> list[float]:
     lines = region.get("lines") or []
     pts = [pt for poly in lines for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
@@ -866,7 +1029,7 @@ def resolve_region_colors_hex(region: dict[str, Any]) -> tuple[str, str]:
                 continue
 
     bg_hex = "#ffffff"
-    for k in ("text_stroke_color", "bg_color", "bg_colors"):
+    for k in ("text_stroke_color", "bg_colors", "bg_color"):
         v = region.get(k)
         if v is not None:
             try:
@@ -950,6 +1113,10 @@ def format_region_summary(idx: int, region: dict[str, Any]) -> dict[str, Any]:
         "polygon_count": len(region.get("lines") or []),
         "has_custom_white_frame": bool(region.get("has_custom_white_frame", False)),
         "white_frame_rect_local": region.get("white_frame_rect_local"),
+        "has_perspective_quad": region_has_perspective_quad(region),
+        "white_frame_quad_local": region.get("white_frame_quad_local")
+        if is_perspective_quad(region.get("white_frame_quad_local"))
+        else None,
     }
 
 
@@ -981,6 +1148,7 @@ def get_page_details_dict(page_path: str | Path, include_polygons: bool = False)
         "inpainted_exists": paths.inpainted_exists,
         "rendered_output_path": str(paths.rendered_output_path),
         "rendered_output_exists": paths.rendered_output_exists,
+        "last_output_path": image_data.get("last_output_path"),
         "image_size": [img_w, img_h],
         "has_mask_raw": bool(image_data.get("mask_raw")),
         "mask_is_refined": bool(image_data.get("mask_is_refined", False)),
@@ -1100,6 +1268,7 @@ ALLOWED_REGION_PATCH_KEYS = frozenset(
         "move_source_box",
         "angle",
         "white_frame_rect_local",
+        "white_frame_quad_local",
     }
 )
 
@@ -1167,11 +1336,17 @@ def apply_region_updates_to_page(
             )
 
         # 2. Font size & Font family
+        old_fs = int(round(float(reg.get("font_size") or 16)))
         if patch.get("font_size") is not None:
-            reg["font_size"] = max(1, int(round(float(patch["font_size"]))))
+            new_fs = max(1, int(round(float(patch["font_size"]))))
+            reg["font_size"] = new_fs
+            if "white_frame_quad_local" not in patch and "white_frame_rect_local" not in patch:
+                scale_region_local_frames_for_font_change(reg, old_fs, new_fs)
         elif patch.get("font_size_delta") is not None:
-            cur_fs = int(round(float(reg.get("font_size") or 16)))
-            reg["font_size"] = max(1, cur_fs + int(round(float(patch["font_size_delta"]))))
+            new_fs = max(1, old_fs + int(round(float(patch["font_size_delta"]))))
+            reg["font_size"] = new_fs
+            if "white_frame_quad_local" not in patch and "white_frame_rect_local" not in patch:
+                scale_region_local_frames_for_font_change(reg, old_fs, new_fs)
 
         if patch.get("font_family") is not None:
             reg["font_family"] = str(patch["font_family"]).strip()
@@ -1252,10 +1427,13 @@ def apply_region_updates_to_page(
         if patch.get("center") is not None:
             cx, cy = (float(v) for v in patch["center"][:2])
             reg["center"] = [cx, cy]
-            # Clear local offset so `center` directly acts as world render center
-            reg.pop("white_frame_rect_local", None)
-            reg.pop("render_box_rect_local", None)
-            reg["has_custom_white_frame"] = False
+            # Clear local offset & stale quads unless caller explicitly sets white_frame_quad_local/rect_local in the same patch
+            if "white_frame_quad_local" not in patch and "white_frame_rect_local" not in patch:
+                reg.pop("white_frame_rect_local", None)
+                reg.pop("render_box_rect_local", None)
+                reg.pop("white_frame_quad_local", None)
+                reg.pop("render_box_quad_local", None)
+                reg["has_custom_white_frame"] = False
 
         dx = float(patch.get("move_dx", 0.0) or 0.0)
         dy = float(patch.get("move_dy", 0.0) or 0.0)
@@ -1272,11 +1450,36 @@ def apply_region_updates_to_page(
         if patch.get("angle") is not None:
             reg["angle"] = float(patch["angle"])
             reg.pop("render_box_rect_local", None)
+            if "white_frame_quad_local" not in patch:
+                reg.pop("render_box_quad_local", None)
 
-        if patch.get("white_frame_rect_local") is not None:
+        if "white_frame_quad_local" in patch:
+            if patch["white_frame_quad_local"] is None:
+                reg.pop("white_frame_quad_local", None)
+                reg.pop("render_box_quad_local", None)
+                if patch.get("white_frame_rect_local") is None:
+                    reg.pop("white_frame_rect_local", None)
+                    reg.pop("render_box_rect_local", None)
+                    reg["has_custom_white_frame"] = False
+            else:
+                quad = _parse_perspective_quad(patch["white_frame_quad_local"])
+                q_xs = [pt[0] for pt in quad]
+                q_ys = [pt[1] for pt in quad]
+                q_bbox = [min(q_xs), min(q_ys), max(q_xs), max(q_ys)]
+                reg["white_frame_quad_local"] = quad
+                reg["render_box_quad_local"] = [list(pt) for pt in quad]
+                reg["white_frame_rect_local"] = q_bbox
+                reg["render_box_rect_local"] = list(q_bbox)
+                reg["has_custom_white_frame"] = True
+
+        if patch.get("white_frame_rect_local") is not None and patch.get("white_frame_quad_local") is None:
             wf = [float(v) for v in patch["white_frame_rect_local"][:4]]
+            if len(wf) < 4:
+                raise ValueError("white_frame_rect_local must have 4 numbers [x1, y1, x2, y2]")
             reg["white_frame_rect_local"] = wf
             reg["has_custom_white_frame"] = True
+            reg.pop("white_frame_quad_local", None)
+            reg.pop("render_box_quad_local", None)
 
         modified_summaries.append(format_region_summary(idx, reg))
 
@@ -1305,7 +1508,7 @@ def align_regions_on_page(
         with Image.open(paths.display_base_path) as im:
             img_w, img_h = float(im.width), float(im.height)
 
-    boxes = {i: region_bbox_xyxy(regions[i]) for i in valid_indices}
+    boxes = {i: region_render_world_bbox_xyxy(regions[i]) for i in valid_indices}
     centers = {i: region_center(regions[i]) for i in valid_indices}
 
     if mode in ("distribute_horizontal", "distribute_vertical"):

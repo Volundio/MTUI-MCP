@@ -1,11 +1,11 @@
 """Optional live IPC bridge to a running `manga-translator-ui --mcp` Qt GUI session.
 
-Compatible with `desktop_qt_ui/mcp_transport.py` & `mcp_client.py` (Windows Named Pipe
-or Unix Domain Socket authenticated via `~/.cache/mtui-mcp/mtui-<hash>.key`).
-Allows MTUI-MCP to:
-- Wait for an active GUI translation batch (`wait_for_translation`),
-- Drive live canvas edits & shared Qt `undo`/`redo` history when the user has the GUI open,
-while falling back 100% seamlessly to MTUI-MCP's standalone warm GPU worker when closed!
+NOTE: Stock upstream `hgmzhn/manga-translator-ui` (`db60bb48`) does NOT ship
+`desktop_qt_ui/mcp_transport.py`, `mcp_client.py`, or a `--mcp` desktop CLI flag.
+This bridge activates only when running a custom `--mcp`-enabled desktop fork
+(Windows Named Pipe or Unix Domain Socket authenticated via `~/.cache/mtui-mcp/mtui-<hash>.key`).
+On stock upstream `manga-translator-ui`, `is_live_gui_session_available()` safely returns
+`False`, and all headless `mtui_*` tools + MTUI-MCP's warm GPU worker operate directly on disk!
 """
 
 from __future__ import annotations
@@ -58,7 +58,11 @@ def call_live_gui(
         raise ValueError("Live GUI IPC request exceeds 256 KiB")
     address, key_file = gui_session_paths(session_name)
     if not key_file.is_file():
-        raise RuntimeError("No active manga-translator-ui --mcp GUI session key found")
+        raise RuntimeError(
+            "No active manga-translator-ui --mcp GUI session key found "
+            "(stock upstream hgmzhn/manga-translator-ui does not include --mcp IPC; "
+            "use headless mtui_* tools directly)."
+        )
 
     with Client(address, authkey=key_file.read_bytes()) as peer:
         peer.send_bytes(packet)

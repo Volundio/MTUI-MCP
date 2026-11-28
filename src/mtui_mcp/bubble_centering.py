@@ -10,7 +10,8 @@ import numpy as np
 from PIL import Image
 
 from .path_resolver import PagePaths, list_manga_pages_in_path, resolve_page_paths
-from .project_store import apply_region_updates_to_page, load_page_json
+from .project_store import apply_region_updates_to_page, load_page_json, region_has_perspective_quad
+from .richtext_builder import region_max_richtext_blur
 
 
 def detect_all_concave_cusps(sub_mask: np.ndarray, pts_arr: np.ndarray) -> list[tuple[int, np.ndarray, float]]:
@@ -425,6 +426,8 @@ def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict[str, Any]
             continue
         if abs(float(r.get("angle", 0.0) or 0.0)) >= 3.0:
             continue
+        if region_has_perspective_quad(r):
+            continue
         cx, cy = float(r["center"][0]), float(r["center"][1])
         ix, iy = max(0, min(w - 1, int(round(cx)))), max(0, min(h - 1, int(round(cy))))
         if inp_gray[iy, ix] < 235:
@@ -521,6 +524,27 @@ def assign_exclusive_page_ink_masks(ink_full: np.ndarray, regs: list[dict[str, A
     return out
 
 
+def _extract_page_exclusive_inks(
+    inp_g: np.ndarray,
+    res_g: Optional[np.ndarray],
+    regs: list[dict[str, Any]],
+) -> dict[int, np.ndarray]:
+    """Extract per-region rendered ink masks, using a lower luma threshold (``>= 18.0``) for regions with ``richtext.v1`` ``blur > 0.2``."""
+    if res_g is None or res_g.shape != inp_g.shape or not regs:
+        return {}
+    diff_g = np.clip(inp_g.astype(np.float32) - res_g.astype(np.float32), 0.0, 255.0)
+    ink_std = (diff_g >= 35.0).astype(np.uint8)
+    excl_inks = assign_exclusive_page_ink_masks(ink_std, regs)
+    blurred_indices = [ri for ri, r in enumerate(regs) if isinstance(r, dict) and region_max_richtext_blur(r) > 0.2]
+    if blurred_indices:
+        ink_soft = (diff_g >= 18.0).astype(np.uint8)
+        soft_excl = assign_exclusive_page_ink_masks(ink_soft, regs)
+        for ri in blurred_indices:
+            if ri in soft_excl:
+                excl_inks[ri] = soft_excl[ri]
+    return excl_inks
+
+
 def compute_chapter_optical_centers(target_path: str | Path) -> dict[str, list[dict[str, Any]]]:
     """Compute optical centers without mutating JSON or re-rendering."""
     pages = [p for p in list_manga_pages_in_path(target_path) if p.json_exists and p.inpainted_exists]
@@ -528,15 +552,13 @@ def compute_chapter_optical_centers(target_path: str | Path) -> dict[str, list[d
     for p in pages:
         with Image.open(p.inpainted_path) as im:
             inp_g = np.array(im.convert("L"))
-        ink_m = None
+        res_g: Optional[np.ndarray] = None
         if p.rendered_output_exists and p.rendered_output_path and p.rendered_output_path.is_file():
             with Image.open(p.rendered_output_path) as rim:
                 res_g = np.array(rim.convert("L"))
-            if res_g.shape == inp_g.shape:
-                ink_m = (np.clip(inp_g.astype(np.float32) - res_g.astype(np.float32), 0.0, 255.0) >= 35.0).astype(np.uint8)
         _, img_data = load_page_json(p)
         regs = img_data.get("regions") or []
-        excl_inks = assign_exclusive_page_ink_masks(ink_m, regs) if ink_m is not None else {}
+        excl_inks = _extract_page_exclusive_inks(inp_g, res_g, regs)
         lobes = partition_page_white_bubbles(inp_g, regs)
         page_items: list[dict[str, Any]] = []
         for ri, (lobe_m, real_m) in sorted(lobes.items()):
@@ -589,16 +611,14 @@ def run_closed_loop_bubble_centering(
                 continue
             p_fresh = resolve_page_paths(p.source_path)
             inp_g = inp_cache[p.source_path.name]
-            ink_m = None
+            res_g: Optional[np.ndarray] = None
             if p_fresh.rendered_output_exists and p_fresh.rendered_output_path and p_fresh.rendered_output_path.is_file():
                 with Image.open(p_fresh.rendered_output_path) as rim:
                     res_g = np.array(rim.convert("L"))
-                if res_g.shape == inp_g.shape:
-                    ink_m = (np.clip(inp_g.astype(np.float32) - res_g.astype(np.float32), 0.0, 255.0) >= 35.0).astype(np.uint8)
 
             _, img_data = load_page_json(p_fresh)
             regs = img_data.get("regions") or []
-            excl_inks = assign_exclusive_page_ink_masks(ink_m, regs) if ink_m is not None else {}
+            excl_inks = _extract_page_exclusive_inks(inp_g, res_g, regs)
             upds: list[dict[str, Any]] = []
             page_items: list[dict[str, Any]] = []
             for ri, (lobe_m, real_m) in sorted(lobes.items()):
@@ -621,7 +641,7 @@ def run_closed_loop_bubble_centering(
                     nx, ny = res_pt
                     page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
                     if abs(nx - cx) >= 0.9 or abs(ny - cy) >= 0.9:
-                        target_key = {"region_uid": str(r["region_uid"])} if r.get("region_uid") else {"index": ri}
+                        target_key = {"region_uid": str(r["region_uid"])} if r.get("region_uid") else {"region_index": ri}
                         upds.append({**target_key, "center": [nx, ny]})
             if page_items:
                 report[p.source_path.name] = page_items

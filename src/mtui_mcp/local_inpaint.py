@@ -460,16 +460,114 @@ def apply_mask_operations(
     return cur, added, removed
 
 
+def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """Merge overlapping or touching `[x1, y1, x2, y2]` ROI boxes so blur windows never double-blend."""
+    if not boxes:
+        return []
+    result = [list(b) for b in boxes]
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        new_result: list[list[int]] = []
+        while result:
+            curr = result.pop(0)
+            merged = False
+            for i, other in enumerate(result):
+                if not (curr[2] < other[0] or other[2] < curr[0] or curr[3] < other[1] or other[3] < curr[1]):
+                    result[i] = [
+                        min(curr[0], other[0]),
+                        min(curr[1], other[1]),
+                        max(curr[2], other[2]),
+                        max(curr[3], other[3]),
+                    ]
+                    merged = True
+                    merged_any = True
+                    break
+            if not merged:
+                new_result.append(curr)
+        result = new_result
+    return [(b[0], b[1], b[2], b[3]) for b in result]
+
+
+def _apply_frosted_glass_blur(
+    image_rgb: np.ndarray,
+    binary_mask_u8: np.ndarray,
+    blur_radius: int = 0,
+) -> np.ndarray:
+    """Frosted-glass Gaussian blur matching `manga_translator/inpainting/blur.py` (`BlurInpainter.apply_blur`)."""
+    out = image_rgb.copy()
+    if not np.any(binary_mask_u8 > 0):
+        return out
+
+    h, w = image_rgb.shape[:2]
+    clamped_radius = max(0, min(200, int(blur_radius or 0)))
+    if clamped_radius > 0:
+        ksize = max(3, min(200, clamped_radius))
+    else:
+        ksize = max(21, int(min(h, w) * 0.025))
+    if ksize % 2 == 0:
+        ksize += 1
+
+    dilate_k = max(3, int(min(h, w) * 0.003)) | 1
+    kernel_dilate = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
+    mask_dilated = cv2.dilate(binary_mask_u8, kernel_dilate, iterations=1)
+    feather_k = max(7, (ksize // 3) | 1)
+    feather_r = max(3, feather_k // 2)
+
+    contours, _ = cv2.findContours(mask_dilated, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return out
+
+    pad = max(10, ksize + feather_r + 2)
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for cnt in contours:
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        raw_boxes.append(
+            (
+                max(0, bx - pad),
+                max(0, by - pad),
+                min(w, bx + bw + pad),
+                min(h, by + bh + pad),
+            )
+        )
+
+    for x1, y1, x2, y2 in _merge_overlapping_boxes(raw_boxes):
+        roi_mask = mask_dilated[y1:y2, x1:x2]
+        if not np.any(roi_mask > 0):
+            continue
+        roi_img = image_rgb[y1:y2, x1:x2]
+        roi_telea = cv2.inpaint(roi_img, roi_mask, 3, cv2.INPAINT_TELEA)
+        roi_blurred = cv2.GaussianBlur(roi_telea, (ksize, ksize), 0)
+        dist_outside = cv2.distanceTransform(255 - roi_mask, cv2.DIST_L2, 5)
+        roi_alpha = (
+            0.5 * (1.0 + np.cos(np.pi * np.clip(dist_outside / float(feather_r), 0.0, 1.0)))
+        ).astype(np.float32)
+        if roi_img.ndim == 3:
+            roi_alpha = roi_alpha[:, :, None]
+        out[y1:y2, x1:x2] = np.clip(
+            roi_img.astype(np.float32) * (1.0 - roi_alpha) + roi_blurred.astype(np.float32) * roi_alpha,
+            0,
+            255,
+        ).astype(np.uint8)
+
+    return out
+
+
 def local_inpaint_crop(
     image_rgb: np.ndarray,
     mask_u8: np.ndarray,
-    method: str = "telea",  # "solid_fill" | "telea" | "ns"
+    method: str = "telea",  # "solid_fill" | "telea" | "ns" | "blur"
+    *,
+    blur_radius: int = 0,
 ) -> np.ndarray:
-    """Fast local OpenCV / solid-fill repair on an RGB crop and `{0, 255}` mask."""
+    """Fast local OpenCV / solid-fill / frosted-blur repair on an RGB image/crop and `{0, 255}` mask."""
     out = image_rgb.copy()
     binary = np.where(mask_u8 > 0, 255, 0).astype(np.uint8)
     if not np.any(binary):
         return out
+
+    if method == "blur":
+        return _apply_frosted_glass_blur(image_rgb, binary, blur_radius=blur_radius)
 
     if method == "solid_fill":
         # Per-component ring sampling: snap to pure white paper background when ring is bright so nearby hair/lines never turn white background into a gray rectangle!
@@ -506,11 +604,22 @@ def apply_incremental_local_repair(
     removed_delta: np.ndarray,
     method: str = "telea",
     padding: int = 48,
+    *,
+    blur_radius: int = 0,
 ) -> np.ndarray:
     """Incremental repair matching `EditorControllerInpaintService.async_inpaint`."""
     h, w = base_rgb.shape[:2]
+    if method == "blur":
+        # Upstream bypasses small-crop incremental mode for `blur` so adaptive kernel size and large blur radii
+        # (`pad = ksize + feather_r + 2` up to 270px) never clip at a 48px crop seam.
+        result = local_inpaint_crop(base_rgb, new_mask, method="blur", blur_radius=blur_radius)
+        if np.any(removed_delta):
+            erased_unmasked = (removed_delta > 0) & (new_mask == 0)
+            result[erased_unmasked] = base_rgb[erased_unmasked]
+        return result
+
     if previous_inpainted_rgb is None or previous_inpainted_rgb.shape[:2] != (h, w):
-        return local_inpaint_crop(base_rgb, new_mask, method=method)
+        return local_inpaint_crop(base_rgb, new_mask, method=method, blur_radius=blur_radius)
 
     result = previous_inpainted_rgb.copy()
     if np.any(removed_delta):
@@ -613,7 +722,7 @@ def add_region_to_page(
         "font_size": int(font_size),
         "font_family": default_font,
         "font_color": fg_hex,
-        "bg_color": bg_rgb,
+        "bg_colors": bg_rgb,
         "stroke_width": float(stroke_width),
         "default_stroke_width": float(stroke_width),
         "direction": d_norm,
@@ -644,7 +753,7 @@ def add_region_to_page(
         image_data["mask_raw"] = encode_mask_base64(new_mask)
         image_data["mask_is_refined"] = True
 
-        if local_inpaint_method in ("solid_fill", "telea", "ns"):
+        if local_inpaint_method in ("solid_fill", "telea", "ns", "blur"):
             prev_inpaint = open_rgb_image(paths.inpainted_path) if paths.inpainted_exists else None
             repaired = apply_incremental_local_repair(
                 base_rgb,
@@ -849,7 +958,9 @@ def merge_regions_on_page(
     else:
         primary.pop("bold", None)
     primary.pop("white_frame_rect_local", None)
+    primary.pop("white_frame_quad_local", None)
     primary.pop("render_box_rect_local", None)
+    primary.pop("render_box_quad_local", None)
     primary["has_custom_white_frame"] = False
 
     regions[ordered[0]] = primary
@@ -881,6 +992,8 @@ def manage_page_paste_overlays(
     opacity: float = 1.0,
     feather_px: int = 3,
     z: int = 0,
+    flip_h: bool = False,
+    flip_v: bool = False,
 ) -> tuple[PagePaths, dict[str, Any]]:
     """Manage `paste_overlays` (compatible with `desktop_qt_ui/editor/paste_overlay_state.py`), including clone-stamp patches!"""
     paths = resolve_page_paths(page_path)
@@ -964,8 +1077,8 @@ def manage_page_paste_overlays(
         "width": target_w,
         "height": target_h,
         "rotation": float(rotation),
-        "flip_h": False,
-        "flip_v": False,
+        "flip_h": bool(flip_h),
+        "flip_v": bool(flip_v),
         "image": b64_png,
     }
     overlays.append(new_item)

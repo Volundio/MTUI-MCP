@@ -18,6 +18,7 @@ from .font_catalog import check_missing_glyphs, check_region_missing_glyphs
 from .font_detector import (
     classify_current_mtui_font,
     classify_vcb_font_entry,
+    is_narrow_kana_stretch_suspect,
     load_font_detection_cache,
     lookup_cached_region_prediction,
     recommend_mtui_font_for_prediction,
@@ -320,14 +321,75 @@ def _measure_raw_stroke_halfwidth(base_gray: np.ndarray, reg: dict[str, Any], bu
     return float(np.percentile(ridge, 78))
 
 
-def measure_page_stroke_widths(
+def _measure_raw_stroke_stem_p90(
+    base_gray: np.ndarray,
+    reg: dict[str, Any],
+    bubble_comp: Optional[np.ndarray] = None,
+) -> float:
+    """Measure 90th-percentile distance-transform ridge radius of raw glyph stems.
+
+    Resistant to thin Mincho hairlines diluting vertical stems, frameless text intersecting tiny
+    white artwork pockets (`bub_cov < 0.45`), and white-haloed dark glyphs (`p50 > 60`).
+    Returns `0.0` when foreground cannot be cleanly isolated (unmeasured).
+    """
+    h, w = base_gray.shape[:2]
+    x1, y1, x2, y2 = region_bbox_xyxy(reg)
+    sx1, sy1 = max(0, int(math.floor(x1))), max(0, int(math.floor(y1)))
+    sx2, sy2 = min(w, int(math.ceil(x2))), min(h, int(math.ceil(y2)))
+    if sx2 - sx1 < 14 or sy2 - sy1 < 14:
+        return 0.0
+    sub_b = base_gray[sy1:sy2, sx1:sx2]
+    if bubble_comp is not None:
+        sub_bub = bubble_comp[sy1:sy2, sx1:sx2]
+        if (
+            np.any(sub_bub)
+            and float(np.mean(sub_bub)) >= 0.45
+            and float(np.percentile(sub_b[sub_bub], 80)) >= 235.0
+        ):
+            fg = (sub_b < 125) & sub_bub
+        elif (
+            float(np.percentile(sub_b, 25)) <= 45.0
+            and float(np.percentile(sub_b, 50)) <= 60.0
+            and float(np.percentile(sub_b, 92)) >= 195.0
+        ):
+            fg = sub_b >= 175
+        else:
+            return 0.0
+    else:
+        if (
+            float(np.percentile(sub_b, 25)) <= 45.0
+            and float(np.percentile(sub_b, 50)) <= 60.0
+            and float(np.percentile(sub_b, 92)) >= 195.0
+        ):
+            fg = sub_b >= 175
+        else:
+            return 0.0
+    if int(np.sum(fg)) < 45:
+        return 0.0
+    nc, cl, cs, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+    main_fg = np.zeros_like(fg, dtype=np.uint8)
+    for cid in range(1, nc):
+        if cs[cid, cv2.CC_STAT_AREA] >= 24:
+            main_fg[cl == cid] = 1
+    if int(np.sum(main_fg)) < 40:
+        return 0.0
+    dt = cv2.distanceTransform(main_fg, cv2.DIST_L2, 5)
+    local_max = cv2.dilate(dt, np.ones((3, 3), dtype=np.uint8))
+    ridge = dt[(main_fg > 0) & (dt >= local_max - 1e-4) & (dt >= 0.95)]
+    if ridge.size < 8:
+        return 0.0
+    return float(np.percentile(ridge, 90))
+
+
+def measure_page_stroke_metrics(
     base_gray: np.ndarray,
     inp_gray: Optional[np.ndarray],
     regions: list[dict[str, Any]],
-) -> tuple[dict[int, float], float]:
-    """Compute per-region raw stroke half-width (`reg_stroke_hw`) and page regular reference (`regular_ref_hw`).
+) -> tuple[dict[int, float], dict[int, float], float]:
+    """Compute per-region raw stroke half-width (`reg_stroke_hw`), p90 stem half-width (`reg_stem_hw`), and `regular_ref_hw`.
 
-    Mirrors `_detect_structural_and_border_cv_issues` so `verify-crops` and `qa_auditor` report identical stroke metrics.
+    Uses the local enclosed white-patch mask (decoupled from frameless artwork protection) and mirrors
+    `_detect_structural_and_border_cv_issues` so `verify-crops` and `qa_auditor` report identical stroke metrics.
     """
     h, w = base_gray.shape[:2]
     reg_to_bub_mask: dict[int, np.ndarray] = {}
@@ -368,15 +430,33 @@ def measure_page_stroke_widths(
                 reg_to_bub_mask[r_idx] = this_bub
 
     reg_stroke_hw: dict[int, float] = {}
+    reg_stem_hw: dict[int, float] = {}
     regular_samples: list[float] = []
     for r_idx, reg in enumerate(regions):
-        shw = _measure_raw_stroke_halfwidth(base_gray, reg, reg_to_bub_mask.get(r_idx))
+        bub_m = reg_to_bub_mask.get(r_idx)
+        shw = _measure_raw_stroke_halfwidth(base_gray, reg, bub_m)
         if shw > 0:
             reg_stroke_hw[r_idx] = shw
             ff_cur = str(reg.get("font_family") or "").strip()
             if ff_cur.split("::")[0].strip() in ("FZHei-B01", "") and not region_is_bold(reg):
                 regular_samples.append(shw)
+        stem = _measure_raw_stroke_stem_p90(base_gray, reg, bub_m)
+        if stem > 0:
+            reg_stem_hw[r_idx] = stem
     regular_ref_hw = min(2.60, float(np.median(regular_samples))) if regular_samples else 2.20
+    return reg_stroke_hw, reg_stem_hw, regular_ref_hw
+
+
+def measure_page_stroke_widths(
+    base_gray: np.ndarray,
+    inp_gray: Optional[np.ndarray],
+    regions: list[dict[str, Any]],
+) -> tuple[dict[int, float], float]:
+    """Compute per-region raw stroke half-width (`reg_stroke_hw`) and page regular reference (`regular_ref_hw`).
+
+    Preserves the legacy 2-tuple return contract; see `measure_page_stroke_metrics` for `(reg_stroke_hw, reg_stem_hw, regular_ref_hw)`.
+    """
+    reg_stroke_hw, _, regular_ref_hw = measure_page_stroke_metrics(base_gray, inp_gray, regions)
     return reg_stroke_hw, regular_ref_hw
 
 
@@ -392,6 +472,7 @@ _INHERENTLY_HEAVY_NO_BOLD_KEYS = (
     "cangsang",
     "guyin",
     "songhei",
+    "zhsrxt",
 )
 _NO_FAUX_BOLD_REQUIRED_KEYS = _INHERENTLY_HEAVY_NO_BOLD_KEYS + ("fzbeiweikaishu",)
 
@@ -824,22 +905,13 @@ def _detect_structural_and_border_cv_issues(
         else None
     )
 
-    # Measure raw stroke half-widths across enclosed-bubble & dark-bubble regions on this page for bold mismatch detection
-    reg_stroke_hw: dict[int, float] = {}
-    regular_stroke_samples: list[float] = []
+    # Measure raw stroke & p90 stem half-widths across enclosed-bubble & dark-bubble regions for bold / CuSong guardrails
     reg_to_bub_mask: dict[int, np.ndarray] = {}
     for lbl, r_list in bubble_to_regs.items():
         this_bub = cv2.dilate((cc_labels == lbl).astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
         for r_idx, _, _ in r_list:
             reg_to_bub_mask[r_idx] = this_bub
-    for r_idx, reg in enumerate(regions):
-        shw = _measure_raw_stroke_halfwidth(base_gray, reg, reg_to_bub_mask.get(r_idx))
-        if shw > 0:
-            reg_stroke_hw[r_idx] = shw
-            ff_cur = str(reg.get("font_family") or "").strip()
-            if ff_cur.split("::")[0].strip() in ("FZHei-B01", "") and not region_is_bold(reg):
-                regular_stroke_samples.append(shw)
-    regular_ref_hw = min(2.60, float(np.median(regular_stroke_samples))) if regular_stroke_samples else 2.20
+    reg_stroke_hw, reg_stem_hw, regular_ref_hw = measure_page_stroke_metrics(base_gray, inp_gray, regions)
 
     for r_idx, shw in reg_stroke_hw.items():
         reg = regions[r_idx]
@@ -943,7 +1015,26 @@ def _detect_structural_and_border_cv_issues(
             if not top1_fam and top1_name and top1_name != "unknown":
                 top1_fam = classify_vcb_font_entry({"path": top1_name, "serif": False})[0]
             top1_matches_eff_fam = bool(top1_fam and top1_fam == eff_pred_fam)
-            rec_ff, rec_bold, acceptable_fams = recommend_mtui_font_for_prediction(ym_pred)
+            bx1_ym, by1_ym, bx2_ym, by2_ym = region_bbox_xyxy(reg)
+            reg_wh_ym = (max(1.0, bx2_ym - bx1_ym), max(1.0, by2_ym - by1_ym))
+            src_txt_ym = str(reg.get("text") or "").strip()
+            shw_ym = reg_stroke_hw.get(r_idx)
+            stem_ym = reg_stem_hw.get(r_idx, 0.0)
+            rec_ff, rec_bold, acceptable_fams = recommend_mtui_font_for_prediction(
+                ym_pred,
+                raw_stroke_hw=shw_ym,
+                raw_stem_hw=stem_ym,
+                bbox_wh=reg_wh_ym,
+                source_text=src_txt_ym,
+                page_wh=(w, h),
+            )
+            narrow_kana_stretch = is_narrow_kana_stretch_suspect(
+                ym_pred,
+                bbox_wh=reg_wh_ym,
+                source_text=src_txt_ym,
+                raw_stem_hw=(stem_ym if stem_ym > 0.0 else None),
+                page_wh=(w, h),
+            )
             cur_fam = classify_current_mtui_font(eff_ff)
             fam_probs = ym_pred.get("family_probs") or {}
             mincho_prob = float(fam_probs.get("MINCHO") or 0.0)
@@ -964,6 +1055,14 @@ def _detect_structural_and_border_cv_issues(
                     if (is_false_songti or pred_conf >= 0.82 or (top1_matches_eff_fam and top1_prob >= 0.48) or has_prop)
                     else "warning"
                 )
+                narrow_note = ""
+                if narrow_kana_stretch and not is_false_songti:
+                    sev = "warning"
+                    narrow_note = (
+                        " [narrow pure-kana strip may be aspect-stretched by YuzuMarker — "
+                        "keep 'FZHei-B01' if Raw kana matches regular Antique dialogue, "
+                        f"only switch to {rec_ff!r} if 1:1 Raw strokes genuinely confirm it]"
+                    )
                 prop_note = (
                     f" [neighbor-propagated from #{ym_pred.get('neighbor_source_ridx')}]"
                     if has_prop
@@ -984,7 +1083,7 @@ def _detect_structural_and_border_cv_issues(
                             f"Region #{r_idx} ({vis_txt_f!r}) uses {eff_ff!r} ({cur_fam}), "
                             f"but local YuzuMarker 4x Ensemble detected raw Japanese font {top1_name!r} "
                             f"(top1={top1_prob:.2f}, family={eff_pred_fam} {pred_conf:.2f}{prop_note}) -> "
-                            f"recommended {rec_ff!r} (bold={rec_bold})!"
+                            f"recommended {rec_ff!r} (bold={rec_bold})!{narrow_note}"
                         ),
                     }
                 )
@@ -1031,6 +1130,8 @@ def _detect_structural_and_border_cv_issues(
                             or shw_cur >= max(2.55, regular_ref_hw * 1.18)
                         ):
                             is_high_conf_bold = False
+                    if narrow_kana_stretch:
+                        is_high_conf_bold = False
                     b_sev = "error" if is_high_conf_bold else "warning"
                     if is_cur_songti:
                         verify_hint = (

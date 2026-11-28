@@ -108,7 +108,7 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
    aac verify-crops --chapter-dir "<CHAPTER>" --out-dir "<QA>/verify_crops" [--pages 7,13 | --page-start X --page-end Y] [--cards-per-sheet 3]
    ```
    每张 `verify_sheet_*.png` 都要 `read_file` 看过，一张不跳。气泡卡片是 `RAW | RENDERED` 双联图；框外无框字卡片是 `RAW | INPAINTED | RENDERED` 三联图，重点看中间栏的修图质量。按**五项必检**逐框核对：
-   1. 修图：黑框完整、残墨清干净、框外原画无误伤、无框字的遮罩影响降到最小、`[ORPHAN-MASK]` 已还原；**Gate B 擦除气泡内残墨后必须复核居中**：擦净大块残墨（如原图省略号/振假名）后，气泡有效空间已变化，必须只对该 `region_index` 重居中或手动微调 `center`（避免因未重居中导致偏心，或整页重居中顶偏同页已手动微调的区域）；
+   1. 修图：黑框完整、残墨清干净、框外原画无误伤、无框字的遮罩影响降到最小、`[ORPHAN-MASK]` 已还原；**Gate B 擦除气泡内残墨后必须复核居中**：擦净大块残墨（如原图省略号/振假名）后，气泡有效空间已变化，必须只对该 `region_index` 重居中或手动微调 `center`（避免因未重居中导致偏心，或整页重居中顶偏同页已手动微调的区域；**注意：对卡片带 `[PERSP-QUAD]` 标记即 `has_perspective_quad=True` 的四点透视框，切勿在未同步保留 `white_frame_quad_local` 的情况下覆盖 `center` 或 `angle`，以免清掉透视变形**）；
    2. 字体与字重符合原图（遵守 `[LOCKED>=0.90]`）；
    3. 字号占空比：常规对白占气室内高 62%~75%；1~3 字的短吼放大到 55%~65%；
    4. 断句：没有破词、行首没有粘附助词、没有孤字尾列、没有单列突刺、没有中间凹坑、字块不重叠；
@@ -120,8 +120,9 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
 
 ### Stage 7 · 三栏对比报告与临时快照清理
 ```bash
-aac compare --raw-dir "<CHAPTER>" --before-dir "<QA>/before_result" --after-dir "<CHAPTER>/manga_translator_work/result" --out-dir "<QA>/comparisons" --prefix cmp_v1_
+aac compare --raw-dir "<CHAPTER>" --before-dir "<QA>/before_result" --out-dir "<QA>/comparisons" --prefix cmp_v1_
 ```
+（`--after-dir` 可省略：`aac compare` 会通过 `resolve_page_paths` 自动按 `last_output_path` / `last_export_dir` / `-translated` / `manga_translator_work/result` 定位每页最终成图；也可显式指定 `--after-dir "<DIR>"`。）
 - **通关后自动清理快照省空间**：确认本话 `comparisons/` 生成完毕且全话无遗留 `UNRESOLVED` 项（`STATUS: DONE`）后，立即调用 `mtui_snapshots(target_path="<CHAPTER>", action="cleanup")` 删除本话 `.mtui_mcp_snapshots` 临时备份目录；若存在 `UNRESOLVED` 异常页，仅清理其余正常页快照，保留异常页快照供用户抽查。
 - 批量任务继续进入下一话；全部完成后，按 [unattended_batch_ops.md](references/unattended_batch_ops.md) 的模板输出**一份总报告**。
 

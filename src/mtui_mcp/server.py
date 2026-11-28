@@ -69,9 +69,9 @@ Recommended Agent Workflow after `manga-translator-ui` finishes translating a ma
    - Call `mtui_inspect_page_visual` (`mode="side_by_side"` or `"inpaint_check"`) to visually compare Original vs Inpainted+Mask vs Rendered.
    - For bubbles needing closer repair or layout tuning, call `mtui_inspect_region_visual` to view zoomed 3-panel strips with exact world `(X, Y)` pixel coordinate rulers!
 3. Proofreading, Image Repair & Typesetting:
-   - Text, Line-Breaking & Typography: Use `mtui_update_regions` (or `mtui_batch_edit_chapter` across all pages) to fix translations, `\n` line breaks, `font_size`, `font_family`, `font_color`, `stroke_color`, `stroke_width`, `direction` (`h`/`v`), `alignment` (keep `"left"` for vertical manga bubbles so columns stay top-aligned / 齐顶; NEVER set `"center"` just to center a bubble — use `center-bubbles` / `center` coordinates instead!), `line_spacing`, `letter_spacing`, `center`/`move_dx`/`move_dy`, and `angle`.
+   - Text, Line-Breaking & Typography: Use `mtui_update_regions` (or `mtui_batch_edit_chapter` across all pages) to fix translations, `\n` line breaks, `font_size`, `font_family`, `font_color`, `stroke_color`, `stroke_width`, `direction` (`h`/`v`), `alignment` (keep `"left"` for vertical manga bubbles so columns stay top-aligned / 齐顶; NEVER set `"center"` just to center a bubble — use `center-bubbles` / `center` coordinates instead!), `line_spacing`, `letter_spacing`, `center`/`move_dx`/`move_dy`, `angle`, and 4-point perspective quads (`white_frame_quad_local`; do not blindly overwrite `center`/`angle` when `has_perspective_quad=True` unless clearing perspective).
    - Line-Breaking Policy (Agent-Owned): ALL line breaks (`\n`) MUST be judged and inserted directly by YOU (the Agent) based on semantic phrasing, emotional cadence, punctuation rules (never start a line with closing punctuation; avoid 1-char orphan tail lines), and visual speech-bubble curvature/aspect ratio. Native auto-wrap and HanLP line-breakers are strictly disabled during rendering so your exact `\n` breaks are rendered 100% verbatim!
-   - Font Styles & Rich Text: Bold, italic, underline, strikethrough, emphasis dots (着重号), Ruby furigana (注音), TCY horizontal-in-vertical (`!!`/`2026`), outer stroke, and glow MUST be set via `mtui_style_region_richtext` (or `rich_style`/`rich_spans` in `mtui_update_regions`), which builds strict `richtext.v1` documents.
+   - Font Styles & Rich Text: Bold, italic, underline, strikethrough, emphasis dots (着重号), Ruby furigana (注音 + `rubyInherit`), TCY horizontal-in-vertical (`!!`/`2026`), outer stroke, glow, and glyph blur/motion-blur (`blur`/`blurAngle`/`blurRadial`/`blurMotion`/`blurMotionDistance`) MUST be set via `mtui_style_region_richtext` (or `rich_style`/`rich_spans` in `mtui_update_regions`), which builds strict `richtext.v1` documents.
    - Inpainting & Artwork Restoration: Use `mtui_edit_mask_and_inpaint` with world `(X, Y)` coordinates read from the loupe ruler:
      * `add_rects` / `add_polygons` / `dilate_regions` / `auto_detect_ink_rects` to erase leftover furigana/SFX (`inpaint_method="neural"` uses `lama_large`/`lama_mpe` on GPU; `"solid_fill"` instantly fills clean speech bubbles).
      * `erase_rects` / `erase_polygons` to un-mask accidentally wiped panel lines or artwork, restoring crisp original pixels immediately!
@@ -98,6 +98,7 @@ def _render_single_page_via_worker(
     proof_only: bool = False,
     force_backend_inpaint: bool = False,
     export_psd: bool = False,
+    psd_script_only: bool = False,
     inpainter: Optional[str] = None,
 ) -> dict[str, Any]:
     resolved = resolve_page_paths(paths.source_path, explicit_output_dir=output_dir)
@@ -120,6 +121,7 @@ def _render_single_page_via_worker(
             "output_path": str(out_path),
             "force_backend_inpaint": force_backend_inpaint,
             "export_psd": export_psd,
+            "psd_script_only": psd_script_only,
             "inpainter": inpainter,
             "proof_only": proof_only,
         },
@@ -182,6 +184,7 @@ def mtui_status(
             "target_lang": (cfg.get("translator") or {}).get("target_lang"),
             "high_quality_prompt_path": (cfg.get("translator") or {}).get("high_quality_prompt_path"),
             "inpainter": (cfg.get("inpainter") or {}).get("inpainter"),
+            "inpainter_blur_radius": (cfg.get("inpainter") or {}).get("blur_radius"),
             "layout_mode": (cfg.get("render") or {}).get("layout_mode"),
             "default_font_family": (cfg.get("render") or {}).get("font_family"),
             "semantic_linebreak": (cfg.get("render") or {}).get("semantic_linebreak"),
@@ -455,8 +458,8 @@ def mtui_update_regions(
     - `sample_color_from_original` (bool): Automatically sample foreground ink & background bubble colors from the original image!
     - `direction` (`"h"`, `"v"`, `"auto"`), `alignment` (`"left"`, `"center"`, `"right"`, `"auto"`).
     - `line_spacing` (float, default `1.0`), `letter_spacing` (float, default `1.0`), `opacity` (`0.0`..`1.0`).
-    - `center` (`[cx, cy]`), `move_dx` (float), `move_dy` (float), `angle` (float degrees), `bbox_xyxy` (`[x1, y1, x2, y2]`).
-    - `rich_style` (dict) / `rich_spans` (list[dict]): Optional `richtext.v1` styling (bold, italic, color, ruby, tcy, stroke, glow).
+    - `center` (`[cx, cy]`), `move_dx` (float), `move_dy` (float), `angle` (float degrees), `bbox_xyxy` (`[x1, y1, x2, y2]`), `white_frame_rect_local` (`[x1, y1, x2, y2]`), `white_frame_quad_local` (`[[x1, y1], [x2, y2], [x3, y3], [x4, y4]]` 4-point local perspective quad, or `None` to clear perspective warp).
+    - `rich_style` (dict) / `rich_spans` (list[dict]): Optional `richtext.v1` styling (bold, italic, color, ruby, `rubyInherit`, tcy, stroke, glow, blur/motion-blur).
     Pass `expected_revision` (from `mtui_get_page_details`) to guard against concurrent edits, and `proof_only=True` to render a non-destructive proof in `manga_translator_work/proofread/`.
     """
     refreshed_paths, summaries = apply_region_updates_to_page(
@@ -495,26 +498,28 @@ def mtui_style_region_richtext(
     re_render: bool = True,
     proof_only: bool = False,
 ) -> str:
-    """Apply rich-text font styles (`richtext.v1`) to a region: bold, italic, underline, strikethrough, emphasis, Ruby furigana, TCY, inline color/font/size, stroke, outerStroke, glow, and glyph transforms.
+    """Apply rich-text font styles (`richtext.v1`) to a region: bold, italic, underline, strikethrough, emphasis, Ruby furigana, TCY, inline color/font/size, stroke, outerStroke, glow, blur/motion-blur, and glyph transforms.
 
     IMPORTANT: In `manga-translator-ui`, bold/italic/underline/ruby/TCY ONLY take effect via `translation_rich` (`richtext.v1`) — use this tool!
 
-    Supported style fields (in `whole_style` or each item of `spans`):
+    Supported style fields (in `whole_style` or each item of `spans`; pass `None` or canonical defaults like `blur=0.0`, `blurAngle=None`, `rubyInherit=True`, `bold=False` to reset existing runs):
     - `bold`: bool
-    - `italic`: bool (`True` = 10° shear) or float angle in degrees (e.g. `15.0`)
+    - `italic`: bool (`True` = 15° shear) or float angle in degrees (e.g. `15.0`)
     - `underline`: bool, `strikethrough`: bool, `emphasis`: bool (着重号)
     - `color`: `#RRGGBB`, `fontFamily`: str, `fontSize`: float, `scale`: float (e.g. `1.3`)
     - `stroke`: `{"color": "#000000", "width": 0.12}`
     - `outerStroke`: `{"color": "#ffffff", "width": 0.10}`
     - `glow`: `{"color": "#ffee88", "blur": 0.25}`
-    - `kerning`: float, `lineKerning`: float, `verticalAdvance`: `"half"` | `"full"`
-    - `transform`: `{"offsetX": float, "offsetY": float, "rotation": float, "scaleX": float, "scaleY": float}`
+    - `blur`: float (`0.0`..`1.0`), `blurAngle`: float | None (`0.0`..`360.0` directional gradient fade; `0.0` = L->R, `None` = uniform), `blurRadial`: bool, `blurMotion`: bool, `blurMotionDistance`: float (`0.0`..`500.0`)
+    - `rubyInherit`: bool (default `True`; set `False` so Ruby furigana does not inherit base run styling)
+    - `kerning`: float, `preKerning`: float, `lineKerning`: float, `nextKerning`: float, `verticalAdvance`: `"half"` | `"full"`
+    - `transform`: `{"offsetX": float, "offsetY": float, "rotation": float, "mirrorX": bool, "mirrorY": bool, "scaleX": float, "scaleY": float}`
 
     Each item in `spans` targets text by ONE of:
     - `"match": "substring"` (exact substring match; optional `"occurrence": 0` for Nth match)
     - `"regex": "pattern"` (e.g. `"[!?！？]{2,3}"`)
     - `"start": int, "end": int` (0-based character slice on visible text)
-    Plus optional `"ruby": "注音文本"` or `"tcy": True` (vertical horizontal-in-vertical 纵中横)!
+    Plus optional `"ruby": "注音文本"`, `"ruby_style": {...}`, `"ruby_inherit": bool`, or `"tcy": True` (vertical horizontal-in-vertical 纵中横)!
     """
     paths = resolve_page_paths(page_path)
     verify_expected_revision(paths, expected_revision)
@@ -567,8 +572,9 @@ def mtui_edit_mask_and_inpaint(
     erase_rects: Optional[list[list[float]]] = None,
     erase_polygons: Optional[list[list[list[float]]]] = None,
     erase_brush_strokes: Optional[list[dict[str, Any]]] = None,
-    inpaint_method: Literal["neural", "solid_fill", "telea", "ns"] = "neural",
+    inpaint_method: Literal["neural", "solid_fill", "telea", "ns", "blur"] = "neural",
     neural_inpainter: Optional[str] = None,
+    blur_radius: Optional[int] = None,
     full_reinpaint: bool = False,
     re_render: bool = True,
 ) -> str:
@@ -585,9 +591,10 @@ def mtui_edit_mask_and_inpaint(
     - Restore accidentally erased artwork / panel borders / screentones:
       * `erase_rects` / `erase_polygons` / `erase_brush_strokes`: Clears mask in those areas and immediately restores crisp original image pixels!
     - `inpaint_method`:
-      * `"neural"` (default): Uses `manga-translator-ui`'s `lama_large` / `lama_mpe` GPU inpainter on ONLY the `[x1-50..x2+50, y1-50..y2+50]` delta crop (<1s!).
+      * `"neural"` (default): Uses `manga-translator-ui`'s `lama_large` / `lama_mpe` GPU inpainter on ONLY the `[x1-50..x2+50, y1-50..y2+50]` delta crop (<1s!), or full-page when `neural_inpainter="blur"`.
       * `"solid_fill"`: Instant clean fill using median surrounding bubble color (ideal for pure white speech bubbles!).
       * `"telea"` / `"ns"`: Fast local OpenCV inpainting without loading neural models.
+      * `"blur"`: Full-page frosted-glass blur inpainting (`blur_radius` `0..200`, `0` = adaptive; for colored webtoon/CG translucent overlays).
     """
     paths = resolve_page_paths(page_path)
     if not paths.display_base_path.is_file():
@@ -623,7 +630,8 @@ def mtui_edit_mask_and_inpaint(
     removed_px = int(sum((removed_delta > 0).sum() for _ in [0]))
 
     inpaint_info: dict[str, Any]
-    if inpaint_method == "neural" and get_runtime_settings().is_engine_available:
+    settings = get_runtime_settings()
+    if inpaint_method == "neural" and settings.is_engine_available:
         inpaint_info = get_worker_client().call(
             "incremental_neural_inpaint",
             {
@@ -633,6 +641,7 @@ def mtui_edit_mask_and_inpaint(
                 "added_mask_b64": encode_mask_base64(added_delta) if added_px > 0 else "",
                 "removed_mask_b64": encode_mask_base64(removed_delta) if removed_px > 0 else "",
                 "inpainter": neural_inpainter,
+                "blur_radius": blur_radius,
                 "full_reinpaint": full_reinpaint,
             },
         )
@@ -643,6 +652,16 @@ def mtui_edit_mask_and_inpaint(
             if full_reinpaint or not refreshed.inpainted_exists
             else open_rgb_image(refreshed.inpainted_path)
         )
+        repair_kwargs: dict[str, Any] = {}
+        resolved_blur_radius: Optional[int] = None
+        if fallback_method == "blur":
+            if blur_radius is not None:
+                resolved_blur_radius = max(0, min(200, int(blur_radius)))
+            else:
+                cfg_dict = settings.load_mtui_config_dict()
+                cfg_br = (cfg_dict.get("inpainter") or {}).get("blur_radius", 0)
+                resolved_blur_radius = max(0, min(200, int(cfg_br or 0)))
+            repair_kwargs["blur_radius"] = resolved_blur_radius
         repaired = apply_incremental_local_repair(
             base_rgb,
             prev_inpaint,
@@ -650,6 +669,7 @@ def mtui_edit_mask_and_inpaint(
             added_delta,
             removed_delta,
             method=fallback_method,
+            **repair_kwargs,
         )
         save_rgb_image_atomic(repaired, refreshed.inpainted_path)
         inpaint_info = {
@@ -657,6 +677,8 @@ def mtui_edit_mask_and_inpaint(
             "inpainted_path": str(refreshed.inpainted_path),
             "method": fallback_method,
         }
+        if resolved_blur_radius is not None:
+            inpaint_info["blur_radius"] = resolved_blur_radius
 
     refreshed = resolve_page_paths(refreshed.source_path)
     render_info = _render_single_page_via_worker(refreshed) if re_render else None
@@ -824,6 +846,9 @@ def mtui_manage_paste_overlays(
     rotation: float = 0.0,
     opacity: float = 1.0,
     feather_px: int = 3,
+    z: int = 0,
+    flip_h: bool = False,
+    flip_v: bool = False,
     re_render: bool = True,
 ) -> str:
     """Manage `paste_overlays` on a page — including `add_clone_patch` (Clone-Stamp a clean screentone/background patch from `source_rect_xyxy` onto `target_center_xy`!)."""
@@ -840,6 +865,9 @@ def mtui_manage_paste_overlays(
         rotation=rotation,
         opacity=opacity,
         feather_px=feather_px,
+        z=z,
+        flip_h=flip_h,
+        flip_v=flip_v,
     )
     if re_render and action != "list":
         info["render_result"] = _render_single_page_via_worker(refreshed)
@@ -868,8 +896,9 @@ def mtui_batch_edit_chapter(
 
     `filter_criteria` optional keys: `translation_contains`, `translation_regex`, `source_contains`, `source_regex`,
     `direction` (`"h"`/`"v"`), `font_family`, `min_font_size`, `max_font_size`, `font_color`, `region_indices`.
-    `set_fields` optional keys: `font_size`, `font_size_delta`, `font_family`, `direction`, `alignment`,
+    `set_fields` optional keys: `font_size`, `font_size_delta` (scales perspective quads automatically), `font_family`, `direction`, `alignment`,
     `font_color`, `stroke_color`, `stroke_width`, `line_spacing`, `letter_spacing`.
+    `rich_style` / `rich_spans` support all `richtext.v1` keys (including `blur`/`blurAngle`/`blurMotion` & `rubyInherit`).
     Set `dry_run=True` to preview all matching regions before writing changes.
     """
     modified_pages, report = batch_edit_chapter_pages(
@@ -955,6 +984,7 @@ def mtui_render_pages(
     proof_only: bool = False,
     force_backend_inpaint: bool = False,
     export_psd: bool = False,
+    psd_script_only: bool = False,
     inpainter: Optional[str] = None,
     center_bubbles: bool = False,
     center_passes: int = 2,
@@ -964,7 +994,7 @@ def mtui_render_pages(
     Set `center_bubbles=True` to also run 2-pass closed-loop optical bubble centering inside the same warm worker
     (zero extra subprocesses or duplicate GPU memory!).
     Set `proof_only=True` to render non-destructive proof image(s) into `manga_translator_work/proofread/` before overwriting final output.
-    Set `export_psd=True` to also generate layered editable Photoshop `.psd` files alongside the rendered images!
+    Set `export_psd=True` to also generate layered editable Photoshop `.psd` files alongside the rendered images (`psd_script_only=True` emits only the JSX script)!
     """
     pages = [p for p in list_manga_pages_in_path(target_path) if p.json_exists]
     if not pages:
@@ -982,6 +1012,7 @@ def mtui_render_pages(
             proof_only=proof_only,
             force_backend_inpaint=force_backend_inpaint,
             export_psd=export_psd,
+            psd_script_only=psd_script_only,
             inpainter=inpainter,
         )
         results.append(res)
@@ -997,6 +1028,7 @@ def mtui_render_pages(
                 proof_only=False,
                 force_backend_inpaint=False,
                 export_psd=export_psd,
+                psd_script_only=psd_script_only,
                 inpainter=inpainter,
             ),
         )
@@ -1040,9 +1072,11 @@ def mtui_live_gui_session(
 ) -> str:
     """Interact with a live `manga-translator-ui --mcp` desktop GUI window when one is running!
 
+    Note: `--mcp` (`desktop_qt_ui/mcp_transport.py`) is an optional companion GUI fork extension and is not present in stock upstream
+    `hgmzhn/manga-translator-ui`. On stock upstream or when no `--mcp` GUI window is open, `action="status"` cleanly returns
+    `live_gui_connected=False` — use all other `mtui_*` tools directly (they run headlessly against stock upstream via MTUI-MCP's warm GPU worker).
     Supports waiting for an active GUI translation batch (`wait_for_translation`), opening a page on the live Qt canvas (`open_page`),
     stepping the GUI's shared undo/redo history (`undo` / `redo`), or saving the live GUI state (`save_page`).
-    When no `--mcp` GUI window is open, use all other `mtui_*` tools directly (which run headlessly via MTUI-MCP's warm GPU worker).
     """
     if action == "status":
         available = is_live_gui_session_available(session_name)
@@ -1072,10 +1106,11 @@ def mtui_ocr_or_translate_regions(
     run_translate: bool = False,
     translator: Optional[str] = None,
     target_lang: Optional[str] = None,
+    ocr: Optional[str] = None,
     commit: bool = False,
     re_render: bool = False,
 ) -> str:
-    """Run `manga-translator-ui`'s native OCR (`48px`/`mocr`/etc.) and/or Translator on specific regions or `[x1, y1, x2, y2]` boxes."""
+    """Run `manga-translator-ui`'s native OCR (`48px`/`mocr`/`paddleocr_vl`/etc.) and/or Translator on specific regions or `[x1, y1, x2, y2]` boxes."""
     paths = resolve_page_paths(page_path)
     res = get_worker_client().call(
         "ocr_or_translate_regions",
@@ -1088,6 +1123,7 @@ def mtui_ocr_or_translate_regions(
             "run_translate": run_translate,
             "translator": translator,
             "target_lang": target_lang,
+            "ocr": ocr,
             "commit": commit,
         },
     )
@@ -1104,6 +1140,13 @@ def mtui_run_translation_pipeline(
     overwrite: bool = True,
     use_gpu: Optional[bool] = None,
     output_format: Optional[str] = None,
+    use_subprocess: bool = False,
+    memory_limit: Optional[int] = None,
+    memory_percent: Optional[float] = None,
+    batch_per_restart: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    attempts: Optional[int] = None,
+    disable_onnx_gpu: bool = False,
 ) -> str:
     """Execute `manga-translator-ui` (`python -m manga_translator local`) on untranslated image(s) or folder(s)."""
     res = get_worker_client().call(
@@ -1115,6 +1158,13 @@ def mtui_run_translation_pipeline(
             "overwrite": overwrite,
             "use_gpu": use_gpu,
             "output_format": output_format,
+            "subprocess": use_subprocess,
+            "memory_limit": memory_limit,
+            "memory_percent": memory_percent,
+            "batch_per_restart": batch_per_restart,
+            "batch_size": batch_size,
+            "attempts": attempts,
+            "disable_onnx_gpu": disable_onnx_gpu,
         },
         timeout_sec=1800.0,
     )
@@ -1146,7 +1196,7 @@ def proofread_and_polish_chapter(target_folder: str) -> str:
 4. **排版、字号、字体、颜色、样式与断句精修**
    - 用 `mtui_list_fonts(cjk_only=True)` 查看可用漫画字体（对生僻字传入 `check_text_glyphs` 防止缺字）。
    - 对普通对白、内心独白、旁白、拟声词分别挑选合适字体、字号、字色/描边色（可用 `sample_color_from_original=True` 自动吸取原图墨色）、竖排/横排（`direction`）和字行距。
-   - 需要加粗、斜体、着重号、注音（Ruby）、竖排内横排（TCY 如 `！？`、数字）、双层描边或发光时，调用 `mtui_style_region_richtext` 生成 `richtext.v1` 样式。
+   - 需要加粗、斜体、着重号、注音（Ruby 及 `rubyInherit`）、竖排内横排（TCY 如 `！？`、数字）、双层描边、发光或文字模糊/动感模糊（`blur`/`blurMotion`）时，调用 `mtui_style_region_richtext` 生成 `richtext.v1` 样式；四点透视招牌/屏幕使用 `white_frame_quad_local` 保持透视形变。
    - **文字断句统一由你（Agent）自行判断**：结合漫画气泡的宽窄弧度、台词语义节奏与情绪停顿，直接在 `mtui_update_regions` 的 `translation` 中用 `\\n` 编写最自然的分行（避免行首出现句读标点、避免末行出现单字寡行），并搭配合适的 `font_size` 与 `center` 微调。后端已关闭一切原生自动换行，100% 原样渲染你指定的断句。
 
 5. **重渲染与复检交付**

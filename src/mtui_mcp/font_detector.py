@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 from .config import get_runtime_settings
 from .path_resolver import PagePaths
-from .project_store import region_bbox_xyxy
+from .project_store import _atomic_replace_with_retry, region_bbox_xyxy
 
 FONT_COUNT = 6150
 INPUT_SIZE = 512
@@ -66,6 +66,63 @@ _TEXTBOOK_KYOKASHO_SUBSTRS: tuple[str, ...] = (
     "教科",
     "klee",
 )
+
+# Punctuation/symbol stripper shared with `engine_worker.py` (`n_clean_chars` & narrow-kana stretch detection)
+CLEAN_STRIP_RE = re.compile(r"[\s…‥・！？!?‼⁉⁈⁇、。,.「」『』（）()【】―─ー〜～︙│]+")
+_KANA_ONLY_RE = re.compile(r"^[\u3040-\u309f\u30a0-\u30ffー]+$")
+
+THIN_STEM_CUSONG_THRESHOLD_PX = 2.45
+THIN_STROKE_CUSONG_FALLBACK_PX = 2.15
+
+
+def page_resolution_scale(page_wh: Optional[tuple[int, int]]) -> float:
+    """Return single-page horizontal scale relative to a 1350x1920 tankobon page (spread-, webtoon-, and unit-test-safe)."""
+    if not page_wh:
+        return 1.0
+    w, h = float(page_wh[0]), float(page_wh[1])
+    if w <= 0.0 or h <= 0.0 or max(w, h) < 900.0:
+        return 1.0
+    eff_w = min(w / 2.0, h * (1350.0 / 1920.0)) if w > 1.15 * h else w
+    return max(0.60, min(2.50, eff_w / 1350.0))
+
+
+def is_narrow_kana_stretch_suspect(
+    pred: dict[str, Any],
+    *,
+    bbox_wh: Optional[tuple[float, float]] = None,
+    source_text: Optional[str] = None,
+    raw_stem_hw: Optional[float] = None,
+    page_wh: Optional[tuple[int, int]] = None,
+) -> bool:
+    """Return True when a short pure-kana narrow strip risks anisotropic 512x512 stretch distortion in YuzuMarker."""
+    if pred.get("neighbor_propagated_family"):
+        return False
+    if not bbox_wh or not source_text:
+        return False
+    bw, bh = float(bbox_wh[0]), float(bbox_wh[1])
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+    scale = page_resolution_scale(page_wh)
+    aspect = max(bh / bw, bw / bh)
+    min_side = min(bw, bh)
+    if aspect < 3.5 or min_side > 44.0 * scale:
+        return False
+    src_clean = CLEAN_STRIP_RE.sub("", str(source_text).strip())
+    if not src_clean or len(src_clean) > 3:
+        return False
+    if not _KANA_ONLY_RE.match(src_clean):
+        return False
+    if raw_stem_hw is not None and float(raw_stem_hw) >= 2.50 * scale:
+        return False
+    # Spare genuine thin/medium Mincho strips (e.g. `RyuminPr6N-Medium`, `bold_prob < 0.25`, `heavy_prob < 0.10`)
+    if (
+        str(pred.get("pred_family") or "") == "MINCHO"
+        and "bold_prob" in pred
+        and float(pred.get("bold_prob") or 0.0) < 0.25
+        and float(pred.get("heavy_prob") or 0.0) < 0.10
+    ):
+        return False
+    return True
 
 
 def classify_vcb_font_entry(entry: dict[str, Any]) -> tuple[str, str]:
@@ -323,13 +380,13 @@ def classify_current_mtui_font(font_family: str) -> str:
         return "GUYIN"
     if any(k in fl for k in ("lisu", "stliti", "lishu", "隶", "willow", "糸柳")):
         return "REISHO"
-    if any(k in fl for k in ("jianzhi", "zongyi", "fangyuan", "huangyou", "kuaile")):
+    if any(k in fl for k in ("jianzhi", "zongyi", "fangyuan", "huangyou", "kuaile", "zhsrxt")):
         return "POP_CHISEL"
     if any(k in fl for k in ("zhunyuan", "rounded", "lantingyuan", "youyuan", "swei gothic")):
         return "ROUND_GOTHIC"
     if any(k in fl for k in ("wenkai", "zhiyi", "xiaolai", "yozai")):
         return "KYOKASHO_PEN"
-    if any(k in fl for k in ("kai", "weibei", "cangsang", "shuti", "zhsrxt", "xing", "cao")):
+    if any(k in fl for k in ("kai", "weibei", "cangsang", "shuti", "xing", "cao")):
         return "KAISHO_BRUSH"
     if any(k in fl for k in ("yasong", "cusong", "serif", "huiwen", "soukou", "simsun", "song", "fangsong")):
         return "MINCHO"
@@ -361,7 +418,15 @@ def _recommend_textbook_kyokasho(
     return rec_ff, False, {"KYOKASHO_PEN", "KAISHO_BRUSH", "ROUND_GOTHIC", "ANTIQUE"}
 
 
-def recommend_mtui_font_for_prediction(pred: dict[str, Any]) -> tuple[str, bool, set[str]]:
+def recommend_mtui_font_for_prediction(
+    pred: dict[str, Any],
+    *,
+    raw_stroke_hw: Optional[float] = None,
+    raw_stem_hw: Optional[float] = None,
+    bbox_wh: Optional[tuple[float, float]] = None,
+    source_text: Optional[str] = None,
+    page_wh: Optional[tuple[int, int]] = None,
+) -> tuple[str, bool, set[str]]:
     """Return `(recommended_font_family, recommended_bold, acceptable_families_set)` for a YuzuMarker prediction."""
     eff_fam = str(pred.get("neighbor_propagated_family") or pred.get("pred_family") or "ANTIQUE")
     bold_p = float(pred.get("bold_prob") or 0.0)
@@ -400,8 +465,8 @@ def recommend_mtui_font_for_prediction(pred: dict[str, Any]) -> tuple[str, bool,
         return "LiSu", bool(bold_p >= 0.70 or heavy_p >= 0.50), {"REISHO"}
 
     if eff_fam == "POP_CHISEL":
-        if "sogei" in top1_font:
-            return "ZCOOL QingKe HuangYou", False, {"POP_CHISEL", "ROUND_GOTHIC"}
+        if any(k in top1_font for k in ("sogei", "zongyi", "综艺", "綜藝", "singeitai", "新艺", "新藝")):
+            return "ZHSRXT2011-GB", False, {"POP_CHISEL"}
         return "FZJianZhi-M23", False, {"POP_CHISEL"}
 
     if eff_fam == "ROUND_GOTHIC":
@@ -414,6 +479,33 @@ def recommend_mtui_font_for_prediction(pred: dict[str, Any]) -> tuple[str, bool,
             k in top1_font for k in ("leigaso", "ultra", "exheavy", "heavy", "-hv", "-eb", "shueishogo", "futo")
         )
         if heavy_p >= 0.35 or is_explicit_heavy_mincho:
+            scale = page_resolution_scale(page_wh)
+            # Explicit `raw_stem_hw == 0.0` means unmeasured (frameless/mixed-bg) and MUST NOT fall back to `raw_stroke_hw`.
+            eff_stem_for_nk: Optional[float] = None
+            if raw_stem_hw is not None:
+                eff_stem_for_nk = float(raw_stem_hw) if float(raw_stem_hw) > 0.0 else None
+            elif raw_stroke_hw is not None and float(raw_stroke_hw) > 0.0:
+                eff_stem_for_nk = float(raw_stroke_hw)
+
+            narrow_stretch = is_narrow_kana_stretch_suspect(
+                pred,
+                bbox_wh=bbox_wh,
+                source_text=source_text,
+                raw_stem_hw=eff_stem_for_nk,
+                page_wh=page_wh,
+            )
+            thin_stem_guard = (
+                raw_stem_hw is not None
+                and 0.0 < float(raw_stem_hw) < THIN_STEM_CUSONG_THRESHOLD_PX * scale
+            )
+            thin_stroke_fallback = (
+                raw_stem_hw is None
+                and raw_stroke_hw is not None
+                and 0.0 < float(raw_stroke_hw) < THIN_STROKE_CUSONG_FALLBACK_PX * scale
+                and (bbox_wh is None or min(float(bbox_wh[0]), float(bbox_wh[1])) < 55.0 * scale)
+            )
+            if narrow_stretch or thin_stem_guard or thin_stroke_fallback:
+                return "FZYaSong-DB-GBK", False, {"MINCHO"}
             return "FZCuSong-B09", False, {"MINCHO"}
         if bold_p < 0.25 and heavy_p < 0.10 and "medium" in top1_font:
             return "FZYaSong-M-GBK", False, {"MINCHO"}
@@ -487,7 +579,7 @@ def save_font_detection_cache_atomic(work_dir: Path, payload: dict[str, Any]) ->
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, cp)
+        _atomic_replace_with_retry(tmp, cp)
         tmp = ""
     finally:
         if tmp and os.path.exists(tmp):

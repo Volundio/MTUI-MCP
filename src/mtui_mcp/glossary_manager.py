@@ -14,10 +14,12 @@ import yaml
 from .config import get_runtime_settings
 from .path_resolver import PagePaths, list_manga_pages_in_path
 from .project_store import (
+    _atomic_replace_with_retry,
     format_region_summary,
     load_page_json,
     resolve_region_colors_hex,
     save_page_json_atomic,
+    scale_region_local_frames_for_font_change,
 )
 from .richtext_builder import (
     apply_span_styles_to_region,
@@ -81,7 +83,7 @@ def _save_yaml_prompt_atomic(path: Path, data: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        os.replace(tmp_name, path)
+        _atomic_replace_with_retry(tmp_name, path)
         tmp_name = ""
     finally:
         if tmp_name and os.path.exists(tmp_name):
@@ -308,10 +310,15 @@ def batch_edit_chapter_pages(
             if set_fields:
                 for k, v in set_fields.items():
                     if k == "font_size":
-                        reg["font_size"] = max(1, int(round(float(v))))
+                        old_fs = int(round(float(reg.get("font_size") or 16)))
+                        new_fs = max(1, int(round(float(v))))
+                        reg["font_size"] = new_fs
+                        scale_region_local_frames_for_font_change(reg, old_fs, new_fs)
                     elif k == "font_size_delta":
-                        cur = int(round(float(reg.get("font_size") or 16)))
-                        reg["font_size"] = max(1, cur + int(round(float(v))))
+                        old_fs = int(round(float(reg.get("font_size") or 16)))
+                        new_fs = max(1, old_fs + int(round(float(v))))
+                        reg["font_size"] = new_fs
+                        scale_region_local_frames_for_font_change(reg, old_fs, new_fs)
                     elif k == "font_family":
                         reg["font_family"] = str(v).strip()
                     elif k == "direction":

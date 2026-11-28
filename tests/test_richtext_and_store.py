@@ -304,3 +304,49 @@ def test_first_class_bold_roundtrip_and_text_update(tmp_path: Path) -> None:
     assert "translation_rich" not in saved3["regions"][0]
 
 
+def test_richtext_v1_blur_and_ruby_inherit_roundtrip_and_reset() -> None:
+    reg = {"translation": "轰隆隆！！", "direction": "v"}
+    doc = apply_span_styles_to_region(
+        reg,
+        whole_style={
+            "blur": 0.35,
+            "blur_angle": 0.0,  # 0.0 = L->R gradient fade, must NOT be dropped as falsy!
+            "blur_motion": True,
+            "blur_motion_distance": 24.0,
+            "color": "#ff3300",
+        },
+        spans=[
+            {
+                "match": "轰隆隆",
+                "ruby": "ゴゴゴ",
+                "ruby_style": {"color": "#000000"},
+            }
+        ],
+    )
+    assert is_rich_text_document(doc)
+    ruby_inline = doc["blocks"][0]["inlines"][0]
+    assert ruby_inline["type"] == "ruby"
+    base_st = ruby_inline["base"][0]["style"]
+    assert base_st["blur"] == 0.35
+    assert base_st["blurAngle"] == 0.0
+    assert base_st["blurMotion"] is True
+    assert base_st["blurMotionDistance"] == 24.0
+    assert base_st["rubyInherit"] is False
+    assert ruby_inline["text"][0]["style"]["color"] == "#000000"
+
+    # Resetting back to canonical defaults via whole_style + span clears non-default fields
+    apply_span_styles_to_region(
+        reg,
+        whole_style={
+            "blur": 0.0,
+            "blurAngle": None,
+            "blurMotion": False,
+            "blurMotionDistance": 0.0,
+            "color": None,
+            "rubyInherit": True,
+        },
+        spans=[{"match": "轰隆隆", "ruby": ""}],
+    )
+    assert "translation_rich" not in reg
+
+

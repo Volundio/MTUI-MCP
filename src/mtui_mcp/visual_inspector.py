@@ -23,6 +23,8 @@ from .project_store import (
     open_rgb_image,
     region_bbox_xyxy,
     region_center,
+    region_perspective_quad_world,
+    region_render_world_bbox_xyxy,
     save_rgb_image_atomic,
 )
 
@@ -82,12 +84,17 @@ def _annotate_regions_on_rgb(
                 pts = np.rint(np.asarray(poly, dtype=np.float32)).astype(np.int32)
                 if pts.ndim == 2 and pts.shape[0] >= 3:
                     cv2.polylines(out, [pts[:, :2]], isClosed=True, color=color, thickness=thick, lineType=cv2.LINE_AA)
+            if draw_centers:
+                quad_w = region_perspective_quad_world(reg)
+                if quad_w is not None:
+                    q_pts = np.rint(np.asarray(quad_w, dtype=np.float32)).astype(np.int32)
+                    cv2.polylines(out, [q_pts[:, :2]], isClosed=True, color=(6, 182, 212), thickness=thick, lineType=cv2.LINE_AA)
 
         if draw_centers:
             cx, cy = (int(round(v)) for v in region_center(reg))
             cv2.drawMarker(out, (cx, cy), color, markerType=cv2.MARKER_CROSS, markerSize=14, thickness=2)
 
-        x1, y1, _, _ = (int(round(v)) for v in region_bbox_xyxy(reg))
+        x1, y1, _, _ = (int(round(v)) for v in region_render_world_bbox_xyxy(reg))
         _draw_badge(out, f"#{idx}", x1, y1, bg_rgb=color)
     return out
 
@@ -354,7 +361,7 @@ def generate_region_loupe_image(
         targets = []
         for i in idxs:
             if 0 <= int(i) < len(regions):
-                targets.append((f"Region #{int(i)}", int(i), region_bbox_xyxy(regions[int(i)])))
+                targets.append((f"Region #{int(i)}", int(i), region_render_world_bbox_xyxy(regions[int(i)])))
 
     if not targets:
         raise ValueError("No valid region_indices or custom_crop_xyxy to inspect")
@@ -381,6 +388,10 @@ def generate_region_loupe_image(
         inp_crop = inpaint_with_mask[cy1:cy2, cx1:cx2].copy()
         ren_crop = rendered_rgb[cy1:cy2, cx1:cx2].copy()
         if r_idx is not None:
+            quad_w = region_perspective_quad_world(regions[r_idx])
+            if quad_w is not None:
+                q_pts = np.rint(np.asarray(quad_w, dtype=np.float32)).astype(np.int32) - np.array([[cx1, cy1]], dtype=np.int32)
+                cv2.polylines(ren_crop, [q_pts], True, (6, 182, 212), 2, cv2.LINE_AA)
             rcx, rcy = region_center(regions[r_idx])
             cv2.drawMarker(
                 ren_crop,

@@ -292,8 +292,22 @@ def resolve_page_paths(
         out_dir = Path(os.path.normpath(os.path.abspath(str(explicit_output_dir))))
         rendered_output_path = out_dir / f"{stem}{out_ext}"
     else:
+        saved_last_output = image_meta.get("last_output_path")
+        saved_last_output_dir: Optional[Path] = None
+        if isinstance(saved_last_output, str) and saved_last_output.strip():
+            cand_last_out = Path(os.path.normpath(os.path.abspath(saved_last_output.strip())))
+            if (
+                cand_last_out.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+                and os.path.normcase(str(cand_last_out)) != os.path.normcase(str(source_path))
+            ):
+                saved_last_output_dir = cand_last_out.parent
+                if cand_last_out.is_file():
+                    rendered_output_path = cand_last_out
+
         saved_export_dir = image_meta.get("last_export_dir")
         candidate_dirs: list[Path] = []
+        if saved_last_output_dir is not None:
+            candidate_dirs.append(saved_last_output_dir)
         if isinstance(saved_export_dir, str) and saved_export_dir.strip():
             candidate_dirs.append(Path(os.path.normpath(saved_export_dir.strip())))
         if cli_cfg.get("save_to_source_dir", False):
@@ -306,14 +320,15 @@ def resolve_page_paths(
             candidate_dirs.append(Path(os.path.normpath(last_out.strip())))
 
         # Prefer an existing rendered output file first
-        for cdir in candidate_dirs:
-            for test_ext in (out_ext, ext, ".png", ".jpg", ".webp"):
-                cand = cdir / f"{stem}{test_ext}"
-                if cand.is_file() and os.path.normcase(str(cand)) != os.path.normcase(str(source_path)):
-                    rendered_output_path = cand
+        if rendered_output_path is None:
+            for cdir in candidate_dirs:
+                for test_ext in (out_ext, ext, ".png", ".jpg", ".webp"):
+                    cand = cdir / f"{stem}{test_ext}"
+                    if cand.is_file() and os.path.normcase(str(cand)) != os.path.normcase(str(source_path)):
+                        rendered_output_path = cand
+                        break
+                if rendered_output_path is not None:
                     break
-            if rendered_output_path is not None:
-                break
 
         # Also check single-file CLI convention `<stem>-translated.<ext>` in same folder
         if rendered_output_path is None:
@@ -327,6 +342,8 @@ def resolve_page_paths(
         if rendered_output_path is None:
             if isinstance(saved_export_dir, str) and saved_export_dir.strip():
                 target_dir = Path(os.path.normpath(saved_export_dir.strip()))
+            elif saved_last_output_dir is not None:
+                target_dir = saved_last_output_dir
             elif cli_cfg.get("save_to_source_dir", False):
                 target_dir = work_dir / RESULT_SUBDIR
             elif isinstance(last_out, str) and last_out.strip() and os.path.isdir(last_out.strip()):

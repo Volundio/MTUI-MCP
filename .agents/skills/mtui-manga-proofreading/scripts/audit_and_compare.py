@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import inspect
 import json
 import math
 import os
@@ -49,7 +50,33 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".avif"}
+_DEFAULT_IMAGE_EXTS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".jfif",
+    ".webp",
+    ".avif",
+    ".bmp",
+    ".tiff",
+    ".tif",
+    ".heic",
+    ".heif",
+}
+_ORDERED_PROBE_EXTS: tuple[str, ...] = (
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".avif",
+    ".bmp",
+    ".jfif",
+    ".tiff",
+    ".tif",
+    ".heic",
+    ".heif",
+)
+IMAGE_EXTS: set[str] = set(_DEFAULT_IMAGE_EXTS)
 
 
 def _natural_sort_key(p: Path) -> list[int | str]:
@@ -58,21 +85,32 @@ def _natural_sort_key(p: Path) -> list[int | str]:
 
 def _ensure_repo_src_on_path() -> Path | None:
     """Locate `src/mtui_mcp` by walking ancestor directories (or `MTUI_MCP_SRC`) without brittle fixed `parents[N]` depth."""
+    found: Path | None = None
     env_src = os.environ.get("MTUI_MCP_SRC", "").strip()
     if env_src:
         env_p = Path(env_src).expanduser().resolve()
         if (env_p / "mtui_mcp" / "__init__.py").is_file():
             if str(env_p) not in sys.path:
                 sys.path.insert(0, str(env_p))
-            return env_p
-    cur = Path(__file__).resolve().parent
-    for anc in (cur, *cur.parents):
-        cand = anc / "src"
-        if (cand / "mtui_mcp" / "__init__.py").is_file():
-            if str(cand) not in sys.path:
-                sys.path.insert(0, str(cand))
-            return cand
-    return None
+            found = env_p
+    if found is None:
+        cur = Path(__file__).resolve().parent
+        for anc in (cur, *cur.parents):
+            cand = anc / "src"
+            if (cand / "mtui_mcp" / "__init__.py").is_file():
+                if str(cand) not in sys.path:
+                    sys.path.insert(0, str(cand))
+                found = cand
+                break
+    if found is not None:
+        try:
+            from mtui_mcp.path_resolver import SUPPORTED_IMAGE_EXTENSIONS
+
+            IMAGE_EXTS.clear()
+            IMAGE_EXTS.update(SUPPORTED_IMAGE_EXTENSIONS)
+        except Exception:
+            pass
+    return found
 
 
 def _discover_mtui_runtime(explicit_root: Path | None = None) -> tuple[Path, Path]:
@@ -161,11 +199,14 @@ _register_system_fonts()
 load_app_dotenv()
 
 cfg_svc = ConfigService(mtui_root)
-if config_path:
-    if not cfg_svc.load_config_file(config_path):
-        raise RuntimeError(f"Failed to load config file: {config_path}")
+try:
+    if config_path:
+        if not cfg_svc.load_config_file(config_path):
+            raise RuntimeError(f"Failed to load config file: {config_path}")
 
-cfg_dict = cfg_svc.get_config().model_dump()
+    cfg_dict = cfg_svc.get_config().model_dump()
+finally:
+    cfg_svc.shutdown()
 cli_cfg = cfg_dict.get("cli", {}).copy()
 cli_cfg["save_text"] = True
 cli_cfg["save_to_source_dir"] = True
@@ -294,25 +335,84 @@ asyncio.run(_run())
 
 
 def _find_rendered_page(res_dir: Path, src_p: Path) -> Path | None:
+    if not res_dir.is_dir():
+        return None
     exact = res_dir / src_p.name
     if exact.is_file():
         return exact
-    for ext in (".png", ".jpg", ".jpeg", ".webp"):
+    for ext in _ORDERED_PROBE_EXTS:
+        if ext in IMAGE_EXTS:
+            cand = res_dir / f"{src_p.stem}{ext}"
+            if cand.is_file():
+                return cand
+    for ext in sorted(IMAGE_EXTS - set(_ORDERED_PROBE_EXTS)):
         cand = res_dir / f"{src_p.stem}{ext}"
         if cand.is_file():
             return cand
     return None
 
 
-def _backup_result_to_before(res_dir: Path, backup_before_dir: Path, overwrite: bool = False) -> int:
-    if not res_dir.is_dir():
-        return 0
+def _resolve_page_rendered_status(src_p: Path) -> tuple[bool, Path | None]:
+    """Resolve `(json_exists, rendered_output_path_if_exists)` via `mtui_mcp.path_resolver.resolve_page_paths`
+    (supporting `last_output_path`, `last_export_dir`, `-translated`, and `manga_translator_work/result`)."""
+    _ensure_repo_src_on_path()
+    src_norm = os.path.normcase(os.path.abspath(str(src_p)))
+    try:
+        from mtui_mcp.path_resolver import resolve_page_paths
+
+        rp = resolve_page_paths(src_p)
+        if rp.rendered_output_exists and rp.rendered_output_path.is_file():
+            if os.path.normcase(os.path.abspath(str(rp.rendered_output_path))) != src_norm:
+                return rp.json_exists, rp.rendered_output_path
+        if rp.json_exists and rp.json_path.is_file():
+            try:
+                raw = json.loads(rp.json_path.read_text(encoding="utf-8"))
+                img_meta = next(iter(raw.values())) if isinstance(raw, dict) and raw else {}
+                last_out = img_meta.get("last_output_path") if isinstance(img_meta, dict) else None
+                if isinstance(last_out, str) and last_out.strip():
+                    cand = Path(last_out)
+                    if (
+                        cand.is_file()
+                        and cand.suffix.lower() in IMAGE_EXTS
+                        and os.path.normcase(os.path.abspath(str(cand))) != src_norm
+                    ):
+                        return True, cand.resolve()
+            except Exception:
+                pass
+        res_fallback = _find_rendered_page(src_p.parent / "manga_translator_work" / "result", src_p)
+        return rp.json_exists, res_fallback
+    except Exception:
+        jp = src_p.parent / "manga_translator_work" / "json" / f"{src_p.stem}_translations.json"
+        return jp.is_file(), _find_rendered_page(src_p.parent / "manga_translator_work" / "result", src_p)
+
+
+def _backup_result_to_before(
+    res_dir: Path,
+    backup_before_dir: Path,
+    overwrite: bool = False,
+    *,
+    source_pages: list[Path] | None = None,
+) -> int:
+    _ensure_repo_src_on_path()
     backup_before_dir.mkdir(parents=True, exist_ok=True)
     existing = [p for p in backup_before_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
     if existing and not overwrite:
         print(f"[BACKUP] Keeping existing {len(existing)} before_result snapshot(s) in {backup_before_dir}", flush=True)
         return len(existing)
+
     copied = 0
+    if source_pages is not None:
+        for sp in sorted(source_pages, key=_natural_sort_key):
+            _, rendered_p = _resolve_page_rendered_status(sp)
+            if rendered_p is not None and rendered_p.is_file():
+                dst_name = f"{sp.stem}{rendered_p.suffix}"
+                shutil.copy2(rendered_p, backup_before_dir / dst_name)
+                copied += 1
+        print(f"[BACKUP] Saved {copied} initial-translation page(s) -> {backup_before_dir}", flush=True)
+        return copied
+
+    if not res_dir.is_dir():
+        return 0
     for rp in sorted((p for p in res_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS), key=_natural_sort_key):
         shutil.copy2(rp, backup_before_dir / rp.name)
         copied += 1
@@ -328,6 +428,7 @@ def cmd_translate_raw(
     config_path: Path | None = None,
 ) -> None:
     """Run headless UI-identical initial translation on raw/missing pages and snapshot `before_result`."""
+    _ensure_repo_src_on_path()
     chapter_dir = chapter_dir.resolve()
     if not chapter_dir.is_dir():
         raise FileNotFoundError(f"Chapter directory not found: {chapter_dir}")
@@ -340,21 +441,21 @@ def cmd_translate_raw(
         raise RuntimeError(f"No image pages found in {chapter_dir}")
 
     work_dir = chapter_dir / "manga_translator_work"
-    json_dir = work_dir / "json"
     res_dir = work_dir / "result"
 
     if overwrite:
         pending_pages = pages
     else:
-        pending_pages = [
-            p for p in pages
-            if not (json_dir / f"{p.stem}_translations.json").is_file() or _find_rendered_page(res_dir, p) is None
-        ]
+        pending_pages = []
+        for p in pages:
+            has_json, rendered_p = _resolve_page_rendered_status(p)
+            if not has_json or rendered_p is None:
+                pending_pages.append(p)
 
     if not pending_pages:
         print(f"[SKIP] All {len(pages)} page(s) in {chapter_dir} already have initial JSON + rendered result.", flush=True)
         if backup_before_dir is not None:
-            _backup_result_to_before(res_dir, backup_before_dir.resolve(), overwrite=False)
+            _backup_result_to_before(res_dir, backup_before_dir.resolve(), overwrite=False, source_pages=pages)
         return
 
     resolved_root, resolved_py = _discover_mtui_runtime(mtui_root)
@@ -381,7 +482,7 @@ def cmd_translate_raw(
         raise SystemExit(proc.returncode)
 
     if backup_before_dir is not None:
-        _backup_result_to_before(res_dir, backup_before_dir.resolve(), overwrite=overwrite)
+        _backup_result_to_before(res_dir, backup_before_dir.resolve(), overwrite=overwrite, source_pages=pages)
 
 
 def _load_cjk_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -493,13 +594,14 @@ def _scan_local_cjk_whitelist() -> tuple[set[str], list[str]]:
 
 
 def cmd_audit(chapter_dir: Path, out_dir: Path) -> None:
+    _ensure_repo_src_on_path()
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = chapter_dir / "manga_translator_work"
     json_dir = work_dir / "json"
     inp_dir = work_dir / "inpainted"
 
     pages = sorted(
-        (p for p in chapter_dir.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}),
+        (p for p in chapter_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
         key=_natural_sort_key,
     )
 
@@ -514,19 +616,13 @@ def cmd_audit(chapter_dir: Path, out_dir: Path) -> None:
 
     for idx, src_p in enumerate(pages, 1):
         jp = json_dir / f"{src_p.stem}_translations.json"
-        ip = inp_dir / f"{src_p.stem}_inpainted{src_p.suffix}"
-        if not ip.is_file():
-            for ext in (".png", ".jpg", ".webp"):
-                cand = inp_dir / f"{src_p.stem}_inpainted{ext}"
-                if cand.is_file():
-                    ip = cand
-                    break
+        ip = _find_inpainted_file(inp_dir, src_p)
 
         if not jp.is_file():
             summary_lines.append(f"P{idx:02d} ({src_p.name}): NO JSON")
             continue
 
-        inp = cv2.imdecode(np.fromfile(str(ip), dtype=np.uint8), cv2.IMREAD_GRAYSCALE) if ip.is_file() else None
+        inp = cv2.imdecode(np.fromfile(str(ip), dtype=np.uint8), cv2.IMREAD_GRAYSCALE) if ip is not None and ip.is_file() else None
 
         raw = json.loads(jp.read_text(encoding="utf-8"))
         img_data = next(iter(raw.values())) if raw else {}
@@ -662,6 +758,13 @@ def cmd_raw_fonts(chapter_dir: Path, out_dir: Path) -> None:
     """Extract 1.6x un-annotated native crops of raw text regions to audit font skeletons AND true tilt angles.
     When chapter total regions <= 140 (almost all standard chapters), includes 100% of regions so mid-page
     normal-sized bubbles without '!' (such as 太丸ゴシック, 古印体, 古籍糸柳) are never missed."""
+    _ensure_repo_src_on_path()
+    try:
+        from mtui_mcp.richtext_builder import region_is_bold as _region_is_bold
+    except Exception:
+        def _region_is_bold(reg: dict) -> bool:
+            return bool(reg.get("bold"))
+
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = chapter_dir / "manga_translator_work"
     json_dir = work_dir / "json"
@@ -670,7 +773,7 @@ def cmd_raw_fonts(chapter_dir: Path, out_dir: Path) -> None:
     cards: list[Image.Image] = []
 
     pages = sorted(
-        (p for p in chapter_dir.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}),
+        (p for p in chapter_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
         key=_natural_sort_key,
     )
     page_records: list[tuple[int, Path, Path, list[dict]]] = []
@@ -689,6 +792,7 @@ def cmd_raw_fonts(chapter_dir: Path, out_dir: Path) -> None:
 
     # Strictly 1:1 native pixels (ZERO resize()!) and compact <=920px 2x2 sheets so remote Vision LLMs
     # NEVER suffer from local resampling artifacts or server-side downscaling aliasing!
+    full_chapter_coverage = True
     for pi, src_p, _jp, regs in page_records:
         ip = _find_inpainted_file(inp_dir, src_p)
         inp = cv2.imdecode(np.fromfile(str(ip), dtype=np.uint8), cv2.IMREAD_GRAYSCALE) if ip is not None else None
@@ -711,7 +815,7 @@ def cmd_raw_fonts(chapter_dir: Path, out_dir: Path) -> None:
             in_b = in_bubbles[ri]
             is_shout = any(ch in str(r.get("text", "")) + str(r.get("translation", "")) for ch in ("!", "！"))
             cur_ff = str(r.get("font_family") or "")
-            is_bold = bool(r.get("bold"))
+            is_bold = _region_is_bold(r)
             tags = [f"{cur_ff}{'+B' if is_bold else ''}"]
             if not in_b:
                 tags.append("[OUT]")
@@ -1169,6 +1273,53 @@ def _estimate_empty_lobe_center(raw_lobe_mask: np.ndarray, reg: dict) -> tuple[f
     return round(cx, 1), round(cy, 1)
 
 
+def _is_perspective_quad(val: object) -> bool:
+    """Return True if `val` is a 4-point `[[x, y], ...]` quad (`white_frame_quad_local` / `render_box_quad_local`)."""
+    if not isinstance(val, (list, tuple)) or len(val) != 4:
+        return False
+    for pt in val:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            return False
+        try:
+            float(pt[0])
+            float(pt[1])
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _perspective_quad_world_bbox(r: dict) -> tuple[float, float, float, float] | None:
+    """Project 4-point local perspective quad (`white_frame_quad_local` / `render_box_quad_local`) to world AABB,
+    matching `EditorControllerExportService._perspective_quad_world` (`controller_export_service.py:440-474`)."""
+    if not isinstance(r, dict):
+        return None
+    quad = None
+    if r.get("has_custom_white_frame") and _is_perspective_quad(r.get("white_frame_quad_local")):
+        quad = r.get("white_frame_quad_local")
+    elif _is_perspective_quad(r.get("render_box_quad_local")):
+        quad = r.get("render_box_quad_local")
+    elif _is_perspective_quad(r.get("white_frame_quad_local")):
+        quad = r.get("white_frame_quad_local")
+    if quad is None:
+        return None
+
+    c = r.get("center")
+    if isinstance(c, (list, tuple)) and len(c) >= 2:
+        cx, cy = float(c[0]), float(c[1])
+    else:
+        wb = _region_world_bbox(r)
+        if wb is None:
+            return None
+        cx, cy = 0.5 * (wb[0] + wb[2]), 0.5 * (wb[1] + wb[3])
+
+    ang = float(r.get("angle", 0.0) or 0.0)
+    rad = math.radians(ang)
+    ca, sa = math.cos(rad), math.sin(rad)
+    wxs = [cx + float(p[0]) * ca - float(p[1]) * sa for p in quad[:4]]
+    wys = [cy + float(p[0]) * sa + float(p[1]) * ca for p in quad[:4]]
+    return min(wxs), min(wys), max(wxs), max(wys)
+
+
 def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     """Return `{region_index: (lobe_mask, real_unsplit_bubble_mask)}` for all white-bubble vertical regions on a page."""
     h, w = inp_gray.shape
@@ -1180,8 +1331,10 @@ def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict]) -> dict
     for i, r in enumerate(regs):
         if str(r.get("direction", "")).lower().startswith("h") or not r.get("center"):
             continue
-        # Skip intentionally tilted regions (|angle| >= 3.0°) so hand-angled asides keep their exact axis
+        # Skip intentionally tilted regions (|angle| >= 3.0°) or 4-point perspective-quad regions
         if abs(float(r.get("angle", 0.0) or 0.0)) >= 3.0:
+            continue
+        if _is_perspective_quad(r.get("white_frame_quad_local")) or _is_perspective_quad(r.get("render_box_quad_local")):
             continue
         cx, cy = float(r["center"][0]), float(r["center"][1])
         ix, iy = max(0, min(w - 1, int(round(cx)))), max(0, min(h - 1, int(round(cy))))
@@ -1275,10 +1428,17 @@ def assign_exclusive_page_ink_masks(ink_full: np.ndarray, regs: list[dict]) -> d
 
 
 def _find_inpainted_file(inp_dir: Path, src_p: Path) -> Path | None:
+    if not inp_dir.is_dir():
+        return None
     cand0 = inp_dir / f"{src_p.stem}_inpainted{src_p.suffix}"
     if cand0.is_file():
         return cand0
-    for ext in (".png", ".jpg", ".webp"):
+    for ext in _ORDERED_PROBE_EXTS:
+        if ext in IMAGE_EXTS:
+            cand = inp_dir / f"{src_p.stem}_inpainted{ext}"
+            if cand.is_file():
+                return cand
+    for ext in sorted(IMAGE_EXTS - set(_ORDERED_PROBE_EXTS)):
         cand = inp_dir / f"{src_p.stem}_inpainted{ext}"
         if cand.is_file():
             return cand
@@ -1475,6 +1635,21 @@ _CORE_VERIFIED_KAISHO_KEYS: tuple[str, ...] = (
 )
 
 
+def _call_recommend_fn_compat(recommend_fn, ym_pred: dict, **extra_kwargs):
+    """Invoke `recommend_fn(ym_pred, ...)` while keeping 1-arg mock lambdas in unit tests compatible."""
+    try:
+        sig = inspect.signature(recommend_fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return recommend_fn(ym_pred, **extra_kwargs)
+        filtered = {k: v for k, v in extra_kwargs.items() if k in params}
+        if filtered:
+            return recommend_fn(ym_pred, **filtered)
+    except (TypeError, ValueError):
+        pass
+    return recommend_fn(ym_pred)
+
+
 def _format_verify_crop_ym_line(
     ym_pred: dict | None,
     *,
@@ -1483,6 +1658,10 @@ def _format_verify_crop_ym_line(
     reg_hw: float,
     recommend_fn,
     classify_fn,
+    stem_hw: float | None = None,
+    bbox_wh: tuple[float, float] | None = None,
+    source_text: str | None = None,
+    page_wh: tuple[int, int] | None = None,
 ) -> tuple[str, tuple[int, int, int], bool]:
     """Build the YM4x diagnostic line for a `verify-crops` card header.
 
@@ -1504,8 +1683,36 @@ def _format_verify_crop_ym_line(
     n_clean_val = int(n_clean_raw) if n_clean_raw is not None else None
     n_clean_str = f"n_clean={n_clean_val}" if n_clean_val is not None else "n_clean=?"
 
-    rec_ff, rec_b, acc_fams = recommend_fn(ym_pred)
+    rec_ff, rec_b, acc_fams = _call_recommend_fn_compat(
+        recommend_fn,
+        ym_pred,
+        raw_stroke_hw=(shw if shw > 0.0 else None),
+        raw_stem_hw=stem_hw,
+        bbox_wh=bbox_wh,
+        source_text=source_text,
+        page_wh=page_wh,
+    )
     cur_fam = classify_fn(ff if ff != "default" else "FZHei-B01")
+
+    narrow_kana_stretch = False
+    if bbox_wh and source_text:
+        _ensure_repo_src_on_path()
+        from mtui_mcp.font_detector import is_narrow_kana_stretch_suspect
+
+        narrow_kana_stretch = is_narrow_kana_stretch_suspect(
+            ym_pred,
+            bbox_wh=bbox_wh,
+            source_text=source_text,
+            raw_stem_hw=(stem_hw if (stem_hw is not None and stem_hw > 0.0) else None),
+            page_wh=page_wh,
+        )
+
+    thin_stem_downgraded = False
+    if not narrow_kana_stretch and ym_fam == "MINCHO" and rec_ff != "FZCuSong-B09":
+        if (stem_hw is not None and stem_hw > 0.0) or (stem_hw is None and shw > 0.0):
+            base_rec_ff, _, _ = recommend_fn(ym_pred)
+            if base_rec_ff == "FZCuSong-B09":
+                thin_stem_downgraded = True
 
     is_low_conf_or_short = bool(
         ym_conf < 0.55
@@ -1518,7 +1725,19 @@ def _format_verify_crop_ym_line(
     has_ym_hi_mismatch = False
     ym_col = (180, 190, 205)
     lock_tag = ""
-    if ym_conf >= 0.90 and not is_low_conf_or_short:
+    if narrow_kana_stretch:
+        lock_tag = " [NARROW-KANA-STRETCH: verify 1:1 raw strokes]"
+        ym_col = (255, 200, 120)
+    elif thin_stem_downgraded:
+        stem_disp = 2.0 * stem_hw if (stem_hw is not None and stem_hw > 0.0) else 2.0 * shw
+        if ym_conf >= 0.90 and not is_low_conf_or_short and cur_fam not in acc_fams:
+            has_ym_hi_mismatch = True
+            lock_tag = f" [THIN-STEM: raw_stem={stem_disp:.1f}px, no CuSong lock] [⚠ HIGH-CONF YM MISMATCH!]"
+            ym_col = (255, 110, 110)
+        else:
+            lock_tag = f" [THIN-STEM: raw_stem={stem_disp:.1f}px, no CuSong lock]"
+            ym_col = (255, 200, 120)
+    elif ym_conf >= 0.90 and not is_low_conf_or_short:
         if cur_fam not in acc_fams:
             has_ym_hi_mismatch = True
             lock_tag = " [⚠ HIGH-CONF YM MISMATCH!]"
@@ -1531,7 +1750,7 @@ def _format_verify_crop_ym_line(
     eff_rec_b = bool(rec_b)
     if ym_fam == "ANTIQUE" and eff_rec_b and (shw <= 0.0 or (shw < 2.50 and shw <= reg_hw * 1.12)):
         eff_rec_b = False
-    if is_low_conf_or_short:
+    if is_low_conf_or_short and not narrow_kana_stretch:
         rec_tag = "[LOW-CONF/SHORT: judge by raw_sw vs reg]"
     else:
         rec_tag = f"rec={rec_ff}{'+B' if eff_rec_b else ''}{lock_tag}"
@@ -1576,7 +1795,7 @@ def cmd_verify_crops(
         region_center,
         visible_text_of_region,
     )
-    from mtui_mcp.qa_auditor import _count_vertical_cells_in_line, _estimate_raw_main_char_size, measure_page_stroke_widths
+    from mtui_mcp.qa_auditor import _count_vertical_cells_in_line, _estimate_raw_main_char_size, measure_page_stroke_metrics
     from mtui_mcp.richtext_builder import region_is_bold
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1653,7 +1872,7 @@ def cmd_verify_crops(
 
         mask_u8 = decode_mask_base64(img_data.get("mask_raw"), (ih, iw))
         in_bubbles = _classify_page_regions_in_bubble(inp_gray, regs) if regs else []
-        reg_stroke_hw, regular_ref_hw = measure_page_stroke_widths(base_gray, inp_gray, regs) if regs else ({}, 2.20)
+        reg_stroke_hw, reg_stem_hw, regular_ref_hw = measure_page_stroke_metrics(base_gray, inp_gray, regs) if regs else ({}, {}, 2.20)
 
         # Sort regions in manga reading order (top-to-bottom bands, right-to-left within band)
         ordered: list[tuple[int, dict, float, float]] = []
@@ -1664,7 +1883,14 @@ def cmd_verify_crops(
                 continue
             cx, cy = region_center(r)
             ordered.append((r_i, r, cx, cy))
-            active_boxes.append(region_bbox_xyxy(r))
+            abx1, aby1, abx2, aby2 = region_bbox_xyxy(r)
+            pquad_ab = _perspective_quad_world_bbox(r)
+            if pquad_ab is not None:
+                abx1 = min(abx1, pquad_ab[0])
+                aby1 = min(aby1, pquad_ab[1])
+                abx2 = max(abx2, pquad_ab[2])
+                aby2 = max(aby2, pquad_ab[3])
+            active_boxes.append((abx1, aby1, abx2, aby2))
         ordered.sort(key=lambda t: (int(t[3] // max(140.0, ih * 0.14)), -t[2]))
 
         for r_i, r, cx, cy in ordered:
@@ -1680,6 +1906,9 @@ def cmd_verify_crops(
             is_b = region_is_bold(r)
             reg_align = str(r.get("alignment") or "auto").strip().lower()
             bx1, by1, bx2, by2 = region_bbox_xyxy(r)
+            raw_bbox_wh = (max(1.0, bx2 - bx1), max(1.0, by2 - by1))
+            pquad_bb = _perspective_quad_world_bbox(r)
+            has_persp_quad = pquad_bb is not None
             lsp = max(0.85, float(r.get("line_spacing", 1.0) or 1.0))
             csp = max(0.85, float(r.get("letter_spacing", 1.0) or 1.0))
             d_r = str(r.get("direction") or "auto").lower()
@@ -1692,6 +1921,12 @@ def cmd_verify_crops(
             else:
                 ew = max((len(ln) for ln in lns), default=1) * fs * csp * 1.06
                 eh = max(1, len(lns)) * fs * lsp * 1.18
+
+            if pquad_bb is not None:
+                bx1 = min(bx1, pquad_bb[0])
+                by1 = min(by1, pquad_bb[1])
+                bx2 = max(bx2, pquad_bb[2])
+                by2 = max(by2, pquad_bb[3])
 
             pad_c = 52 if not is_in_bub else 46
             ux1 = max(0, int(math.floor(min(bx1, cx - ew * 0.52))) - pad_c)
@@ -1753,6 +1988,10 @@ def cmd_verify_crops(
                 reg_hw=regular_ref_hw,
                 recommend_fn=recommend_mtui_font_for_prediction,
                 classify_fn=classify_current_mtui_font,
+                stem_hw=reg_stem_hw.get(r_i, 0.0),
+                bbox_wh=raw_bbox_wh,
+                source_text=str(r.get("text") or "").strip(),
+                page_wh=(iw, ih),
             )
             if has_ym_hi_mismatch:
                 ym_mismatch_flagged += 1
@@ -1772,6 +2011,8 @@ def cmd_verify_crops(
             else:
                 hdr_col = (145, 235, 185)
                 ctx_badge = "[BUBBLE 气泡框]"
+            if has_persp_quad:
+                ctx_badge = f"{ctx_badge} [PERSP-QUAD]"
 
             hdr_h = 74
             gap = 10
@@ -1915,18 +2156,46 @@ def cmd_qa_diff(before_json: Path, after_json: Path, *, pages: list[str] | None 
 # ---------------------------------------------------------------------------
 
 
-def cmd_compare(raw_dir: Path | None, before_dir: Path, after_dir: Path, out_dir: Path, prefix: str = "cmp_") -> None:
-    """Generate 3-panel (Raw | Before | After) comparison PNGs (falls back to 2-panel if raw_dir omitted)."""
+def cmd_compare(
+    raw_dir: Path | None,
+    before_dir: Path,
+    after_dir: Path | None,
+    out_dir: Path,
+    prefix: str = "cmp_",
+) -> None:
+    """Generate 3-panel (Raw | Before | After) comparison PNGs (falls back to 2-panel if raw_dir omitted).
+    When `after_dir` is omitted (`None`) or lacks a matching file, automatically resolves each page's rendered output
+    (`last_output_path` / `last_export_dir` / `-translated` / `manga_translator_work/result`) via `resolve_page_paths`."""
+    _ensure_repo_src_on_path()
     out_dir.mkdir(parents=True, exist_ok=True)
     title_font = _load_cjk_font(24)
     before_files = sorted(
-        p for p in before_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+        (p for p in before_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
+        key=_natural_sort_key,
     )
     count = 0
     for idx, bp in enumerate(before_files, 1):
-        ap = after_dir / bp.name
-        if not ap.is_file():
+        rp: Path | None = None
+        if raw_dir is not None and raw_dir.is_dir():
+            rp = _find_rendered_page(raw_dir, bp)
+
+        ap: Path | None = None
+        if after_dir is not None and after_dir.is_dir():
+            ap = _find_rendered_page(after_dir, bp)
+        if (ap is None or not ap.is_file()) and rp is not None and rp.is_file():
+            _, ap = _resolve_page_rendered_status(rp)
+        if (ap is None or not ap.is_file()) and after_dir is not None:
+            chapter_cand = (
+                after_dir.parent.parent
+                if after_dir.parent.name == "manga_translator_work"
+                else after_dir.parent
+            )
+            if chapter_cand.is_dir():
+                src_cand = _find_rendered_page(chapter_cand, bp)
+                if src_cand is not None and src_cand.is_file():
+                    _, ap = _resolve_page_rendered_status(src_cand)
+
+        if ap is None or not ap.is_file():
             continue
         ib = Image.open(bp).convert("RGB")
         ia = Image.open(ap).convert("RGB")
@@ -1937,12 +2206,10 @@ def cmd_compare(raw_dir: Path | None, before_dir: Path, after_dir: Path, out_dir
             ia = ia.resize((w, h), Image.Resampling.LANCZOS)
 
         ir = None
-        if raw_dir is not None:
-            rp = raw_dir / bp.name
-            if rp.is_file():
-                ir = Image.open(rp).convert("RGB")
-                if ir.size != (w, h):
-                    ir = ir.resize((w, h), Image.Resampling.LANCZOS)
+        if rp is not None and rp.is_file():
+            ir = Image.open(rp).convert("RGB")
+            if ir.size != (w, h):
+                ir = ir.resize((w, h), Image.Resampling.LANCZOS)
 
         header_h, gap, pad = 56, 16, 14
         ncols = 3 if ir is not None else 2
@@ -2037,7 +2304,7 @@ def main() -> None:
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--raw-dir", type=Path, default=None)
     p_cmp.add_argument("--before-dir", type=Path, required=True)
-    p_cmp.add_argument("--after-dir", type=Path, required=True)
+    p_cmp.add_argument("--after-dir", type=Path, default=None, help="Optional explicit rendered dir (auto-resolved via resolve_page_paths when omitted)")
     p_cmp.add_argument("--out-dir", type=Path, required=True)
     p_cmp.add_argument("--prefix", type=str, default="cmp_", help="Filename prefix (bump version e.g. cmp_v2_ to bust UI image cache)")
 
