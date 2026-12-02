@@ -429,6 +429,10 @@ def cmd_translate_raw(
 ) -> None:
     """Run headless UI-identical initial translation on raw/missing pages and snapshot `before_result`."""
     _ensure_repo_src_on_path()
+    if mtui_root is not None:
+        from mtui_mcp.config import get_runtime_settings
+
+        get_runtime_settings().refresh(mtui_root=str(mtui_root))
     chapter_dir = chapter_dir.resolve()
     if not chapter_dir.is_dir():
         raise FileNotFoundError(f"Chapter directory not found: {chapter_dir}")
@@ -2235,38 +2239,49 @@ def cmd_compare(
     print(f"Generated {count} comparison sheets in {out_dir}")
 
 
-def main() -> None:
+def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="MTUI Manga Headless Initial Translation, QA Audit, Centering & Comparison CLI")
+    parser.add_argument("--mtui-root", type=Path, default=None, help="Optional manga-translator-ui root directory")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--mtui-root", type=Path, default=argparse.SUPPRESS, help="Optional manga-translator-ui root directory")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_tr = sub.add_parser("translate-raw", help="Run silent headless UI-identical initial translation on raw/missing pages & snapshot before_result")
+    p_tr = sub.add_parser(
+        "translate-raw",
+        parents=[common],
+        help="Run silent headless UI-identical initial translation on raw/missing pages & snapshot before_result",
+    )
     p_tr.add_argument("--chapter-dir", type=Path, required=True)
     p_tr.add_argument("--backup-before-dir", type=Path, default=None, help="Auto-snapshot initial rendered pages here right after initial translation")
     p_tr.add_argument("--overwrite", action="store_true", help="Re-translate even if JSON + result already exist")
-    p_tr.add_argument("--mtui-root", type=Path, default=None)
     p_tr.add_argument("--config", type=Path, default=None)
 
-    p_aud = sub.add_parser("audit")
+    p_aud = sub.add_parser("audit", parents=[common])
     p_aud.add_argument("--chapter-dir", type=Path, required=True)
     p_aud.add_argument("--out-dir", type=Path, required=True)
 
-    p_rf = sub.add_parser("raw-fonts")
+    p_rf = sub.add_parser("raw-fonts", parents=[common])
     p_rf.add_argument("--chapter-dir", type=Path, required=True)
     p_rf.add_argument("--out-dir", type=Path, required=True)
 
-    p_df = sub.add_parser("detect-fonts", help="Run local YuzuMarker 4x Ensemble font detection & build .yuzumarker_font_cache.json")
+    p_df = sub.add_parser(
+        "detect-fonts",
+        parents=[common],
+        help="Run local YuzuMarker 4x Ensemble font detection & build .yuzumarker_font_cache.json",
+    )
     p_df.add_argument("--chapter-dir", type=Path, required=True)
     p_df.add_argument("--force-refresh", action="store_true")
 
     p_sa = sub.add_parser(
         "script-audit",
+        parents=[common],
         help="Export P001->P_end RTL bilingual script ledger + <=4-bubble 1.6x Raw crops for OCR/mistranslation verification",
     )
     p_sa.add_argument("--chapter-dir", type=Path, required=True)
     p_sa.add_argument("--out-dir", type=Path, required=True)
     p_sa.add_argument("--glossary", type=Path, default=None)
 
-    p_cb = sub.add_parser("center-bubbles")
+    p_cb = sub.add_parser("center-bubbles", parents=[common])
     p_cb.add_argument("--chapter-dir", type=Path, required=True)
     p_cb.add_argument("--out-json", type=Path, default=None)
     p_cb.add_argument("--apply-mcp", action="store_true", help="Run 2-pass closed-loop update + Qt6 re-render via mtui-mcp")
@@ -2274,6 +2289,7 @@ def main() -> None:
 
     p_vc = sub.add_parser(
         "verify-crops",
+        parents=[common],
         help="Generate true >=1.0x native-res [Raw | Rendered] per-region verification sheets with align & YM4x headers",
     )
     p_vc.add_argument("--chapter-dir", type=Path, required=True)
@@ -2285,6 +2301,7 @@ def main() -> None:
 
     p_qa = sub.add_parser(
         "qa-audit",
+        parents=[common],
         help="Run the full mtui_qa_audit headlessly and save the report JSON (Gate A baseline / after-snapshot for qa-diff)",
     )
     p_qa.add_argument("--chapter-dir", type=Path, required=True)
@@ -2294,6 +2311,7 @@ def main() -> None:
 
     p_qd = sub.add_parser(
         "qa-diff",
+        parents=[common],
         help="Compare before/after mtui_qa_audit JSON reports and block any newly introduced errors (Gate B regression lock)",
     )
     p_qd.add_argument("--before-json", type=Path, required=True)
@@ -2301,14 +2319,26 @@ def main() -> None:
     p_qd.add_argument("--pages", type=str, default="", help="Optional comma-separated page names/stems to scope diff")
     p_qd.add_argument("--fail-on-regression", action="store_true")
 
-    p_cmp = sub.add_parser("compare")
+    p_cmp = sub.add_parser("compare", parents=[common])
     p_cmp.add_argument("--raw-dir", type=Path, default=None)
     p_cmp.add_argument("--before-dir", type=Path, required=True)
     p_cmp.add_argument("--after-dir", type=Path, default=None, help="Optional explicit rendered dir (auto-resolved via resolve_page_paths when omitted)")
     p_cmp.add_argument("--out-dir", type=Path, required=True)
     p_cmp.add_argument("--prefix", type=str, default="cmp_", help="Filename prefix (bump version e.g. cmp_v2_ to bust UI image cache)")
+    return parser
 
+
+def main() -> None:
+    parser = _build_arg_parser()
     args = parser.parse_args()
+    cli_mtui_root = getattr(args, "mtui_root", None)
+    if cli_mtui_root is not None:
+        resolved_cli_root = str(cli_mtui_root.expanduser().resolve())
+        os.environ["MTUI_ROOT"] = resolved_cli_root
+        _ensure_repo_src_on_path()
+        from mtui_mcp.config import get_runtime_settings
+
+        get_runtime_settings().refresh(mtui_root=resolved_cli_root)
     if args.cmd == "translate-raw":
         cmd_translate_raw(
             args.chapter_dir,

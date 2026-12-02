@@ -171,7 +171,7 @@ def _extract_faces_from_ttfont(tt: TTFont, file_path: Path, source: str) -> tupl
     return [entry], codepoints
 
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=2048)
 def _inspect_font_file(file_path_str: str, mtime_ns: int, source: str) -> tuple[tuple[FontEntry, ...], frozenset[int]]:
     _ = mtime_ns
     fp = Path(file_path_str)
@@ -275,17 +275,17 @@ def list_available_fonts(
     ]
 
 
-def check_missing_glyphs(font_family_or_selector: str, texts: str | Iterable[str]) -> list[str]:
-    """Return sorted unique printable characters in ``texts`` missing from the target font's cmap."""
-    if not font_family_or_selector:
-        return []
-    family_only = font_family_or_selector.split("::")[0].strip()
-    target_norm = strip_qt_foundry_brackets(family_only).casefold()
+@lru_cache(maxsize=512)
+def _find_font_codepoints(fonts_dir_str: str, fonts_dir_mtime_ns: int, target_norm: str) -> Optional[frozenset[int]]:
+    _ = fonts_dir_mtime_ns
+    if not target_norm:
+        return None
 
-    settings = get_runtime_settings()
     search_dirs: list[tuple[Path, str]] = []
-    if settings.fonts_dir is not None and settings.fonts_dir.is_dir():
-        search_dirs.append((settings.fonts_dir, "project"))
+    if fonts_dir_str:
+        fdir = Path(fonts_dir_str)
+        if fdir.is_dir():
+            search_dirs.append((fdir, "project"))
     for sdir in _system_font_dirs():
         search_dirs.append((sdir, "system"))
 
@@ -315,7 +315,37 @@ def check_missing_glyphs(font_family_or_selector: str, texts: str | Iterable[str
                 break
         if matched_cps is not None:
             break
+    return matched_cps
 
+
+def clear_font_catalog_cache() -> None:
+    """Clear in-memory font file and font-family glyph lookup caches."""
+    _inspect_font_file.cache_clear()
+    _find_font_codepoints.cache_clear()
+
+
+def check_missing_glyphs(font_family_or_selector: str, texts: str | Iterable[str]) -> list[str]:
+    """Return sorted unique printable characters in ``texts`` missing from the target font's cmap."""
+    if not font_family_or_selector:
+        return []
+    family_only = font_family_or_selector.split("::")[0].strip()
+    target_norm = strip_qt_foundry_brackets(family_only).casefold()
+    if not target_norm:
+        return []
+
+    settings = get_runtime_settings()
+    fdir = settings.fonts_dir
+    fdir_str = ""
+    fdir_mtime_ns = 0
+    if fdir is not None and fdir.is_dir():
+        try:
+            fdir_str = str(fdir)
+            fdir_mtime_ns = fdir.stat().st_mtime_ns
+        except OSError:
+            fdir_str = ""
+            fdir_mtime_ns = 0
+
+    matched_cps = _find_font_codepoints(fdir_str, fdir_mtime_ns, target_norm)
     if matched_cps is None:
         return []
 

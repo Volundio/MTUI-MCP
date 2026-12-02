@@ -29,7 +29,7 @@
 
 | 场景 | 推荐处理（按优先级） |
 |---|---|
-| MCP 调用报错或超时 | ① 查 `mtui_status`，worker 挂了就重新预热后重试；② 改用等价的 CLI 子命令（`aac qa-audit`、`aac verify-crops` 等）；③ 把大范围调用拆成单页调用 |
+| MCP 调用报错或超时 | ① 查 `mtui_status`，worker 挂了就重新预热后重试；② 把大范围调用拆成单页调用（如单页 `mtui_qa_audit`）；③ 改用等价的 CLI 子命令（`aac qa-audit`、`aac verify-crops` 等） |
 | GPU 显存不足 / worker 崩溃 | ① 降低并发（暂停新分片的 GPU 任务），重启 worker；② `neural` 修图改为逐区域处理，缩小修补范围；③ 框内白底区域改用 `solid_fill`（**只限框内**） |
 | YuzuMarker 模型缺失或识别失败 | 改成纯原图目视判断字体（按映射表、对照字库样张），继续往下做，报告中注明“该话无模型辅助” |
 | `translate-raw` 某页失败 | ① 重试；② 改用 `mtui_run_translation_pipeline` 单页翻译；③ 用 `mtui_ocr_or_translate_regions` 对这一页逐区域 OCR 和翻译 |

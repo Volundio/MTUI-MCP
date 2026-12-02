@@ -13,6 +13,40 @@ from typing import Any, Optional
 
 logger = logging.getLogger("mtui_mcp.config")
 
+_REPO_DOTENV_PATH = Path(__file__).resolve().parents[2] / ".env"
+
+
+def _read_repo_dotenv(dotenv_path: Optional[Path] = None) -> dict[str, str]:
+    """Read simple ``KEY=VALUE`` pairs from the repo-local ``.env`` file if present."""
+    target = _REPO_DOTENV_PATH if dotenv_path is None else dotenv_path
+    try:
+        if not target.is_file():
+            return {}
+        raw_text = target.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+
+    parsed: dict[str, str] = {}
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and "=" in line[7:]:
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].rstrip()
+        parsed[key] = val
+    return parsed
+
 
 def _is_valid_mtui_root(path: Path) -> bool:
     """Return True if ``path`` looks like a manga-translator-ui root directory."""
@@ -36,6 +70,12 @@ def _discover_mtui_root(explicit: Optional[str] = None) -> Optional[Path]:
         if env_val:
             candidates.append(Path(env_val).expanduser())
 
+    dotenv_vals = _read_repo_dotenv()
+    for env_key in ("MTUI_ROOT", "MANGA_TRANSLATOR_UI_ROOT", "MANGA_TRANSLATOR_ROOT"):
+        dotenv_val = dotenv_vals.get(env_key, "").strip()
+        if dotenv_val:
+            candidates.append(Path(dotenv_val).expanduser())
+
     # Common relative and standard installation locations on Windows/macOS/Linux
     cwd = Path.cwd()
     repo_parent = Path(__file__).resolve().parents[3]
@@ -43,9 +83,9 @@ def _discover_mtui_root(explicit: Optional[str] = None) -> Optional[Path]:
         [
             cwd,
             cwd / "manga-translator-ui",
+            Path("D:/Github_Open/manga-translator-ui"),
             cwd.parent / "manga-translator-ui",
             repo_parent / "manga-translator-ui",
-            Path("D:/Github_Open/manga-translator-ui"),
             Path("D:/manga-translator-ui"),
             Path("C:/manga-translator-ui"),
             Path.home() / "manga-translator-ui",
@@ -77,6 +117,10 @@ def _discover_mtui_python(mtui_root: Optional[Path], explicit: Optional[str] = N
     env_py = os.environ.get("MTUI_PYTHON", "").strip()
     if env_py:
         candidates.append(Path(env_py).expanduser())
+
+    dotenv_py = _read_repo_dotenv().get("MTUI_PYTHON", "").strip()
+    if dotenv_py:
+        candidates.append(Path(dotenv_py).expanduser())
 
     if mtui_root is not None:
         if sys.platform == "win32":
