@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import unicodedata
 from dataclasses import dataclass
 from functools import lru_cache
@@ -19,6 +20,7 @@ logger = logging.getLogger("mtui_mcp.fonts")
 logging.getLogger("fontTools").setLevel(logging.ERROR)
 
 FONT_EXTENSIONS = (".ttf", ".otf", ".ttc", ".otc")
+_FONT_LOOKUP_LOCK = threading.RLock()
 
 
 def strip_qt_foundry_brackets(family: str) -> str:
@@ -83,8 +85,82 @@ _WHITESPACE_CPS = frozenset(
 )
 
 
-def _extract_faces_from_ttfont(tt: TTFont, file_path: Path, source: str) -> tuple[list[FontEntry], set[int]]:
+@dataclass(frozen=True)
+class _FontFaceNameInfo:
+    """Lightweight `name`-table-only metadata for fast cold-start font matching."""
+
+    face_index: int
+    qt_family: str
+    display_name: str
+    style: str
+    selector: str
+    file_path: str
+    source: str
+    exact_names: frozenset[str]
+    stem_norm: str
+
+
+def _extract_face_name_info(tt: TTFont, file_path: Path, source: str, face_index: int = 0) -> _FontFaceNameInfo:
     name_table = tt.get("name")
+    en_family = ""
+    zh_family = ""
+    style_name = "Regular"
+    exact_names: set[str] = set()
+
+    if name_table is not None:
+        for rec in name_table.names:
+            if rec.nameID not in (1, 2, 16, 17):
+                continue
+            try:
+                val = rec.toUnicode().strip()
+            except Exception:
+                continue
+            if not val:
+                continue
+            is_cjk_lang = rec.langID in (0x0804, 0x0404, 0x0C04, 0x0411, 0x0412)
+            if rec.nameID in (16, 1):
+                exact_names.add(val.casefold())
+                stripped_val = strip_qt_foundry_brackets(val)
+                if stripped_val:
+                    exact_names.add(stripped_val.casefold())
+                if is_cjk_lang and not zh_family:
+                    zh_family = val
+                elif rec.langID == 0x0409 and (rec.nameID == 16 or not en_family):
+                    en_family = val
+                elif not en_family:
+                    en_family = val
+            elif rec.nameID in (17, 2) and rec.langID == 0x0409:
+                style_name = val
+
+    raw_primary = en_family or zh_family or file_path.stem
+    qt_family = strip_qt_foundry_brackets(raw_primary)
+    display_name = zh_family or raw_primary
+    if zh_family and en_family and zh_family != en_family:
+        display_name = f"{zh_family} ({en_family})"
+
+    selector = qt_family
+    if style_name and style_name.lower() not in ("regular", "normal", "book", "roman"):
+        selector = f"{qt_family}::{style_name}"
+
+    if qt_family:
+        exact_names.add(qt_family.casefold())
+    if display_name:
+        exact_names.add(display_name.casefold())
+
+    return _FontFaceNameInfo(
+        face_index=face_index,
+        qt_family=qt_family,
+        display_name=display_name,
+        style=style_name,
+        selector=selector,
+        file_path=str(file_path),
+        source=source,
+        exact_names=frozenset(exact_names),
+        stem_norm=file_path.stem.casefold(),
+    )
+
+
+def _extract_faces_from_ttfont(tt: TTFont, file_path: Path, source: str, face_index: int = 0) -> tuple[list[FontEntry], set[int]]:
     codepoints: set[int] = set()
     try:
         cmap = tt.getBestCmap()
@@ -124,47 +200,13 @@ def _extract_faces_from_ttfont(tt: TTFont, file_path: Path, source: str) -> tupl
         # Fallback check for Japanese/Traditional CJK range
         supports_cjk = any(cp in codepoints for cp in (0x3042, 0x6F22, 0x8A9E, 0x6771))
 
-    en_family = ""
-    zh_family = ""
-    style_name = "Regular"
-
-    if name_table is not None:
-        for rec in name_table.names:
-            if rec.nameID not in (1, 2, 16, 17):
-                continue
-            try:
-                val = rec.toUnicode().strip()
-            except Exception:
-                continue
-            if not val:
-                continue
-            is_cjk_lang = rec.langID in (0x0804, 0x0404, 0x0C04, 0x0411, 0x0412)
-            if rec.nameID in (16, 1):
-                if is_cjk_lang and not zh_family:
-                    zh_family = val
-                elif rec.langID == 0x0409 and (rec.nameID == 16 or not en_family):
-                    en_family = val
-                elif not en_family:
-                    en_family = val
-            elif rec.nameID in (17, 2) and rec.langID == 0x0409:
-                style_name = val
-
-    raw_primary = en_family or zh_family or file_path.stem
-    qt_family = strip_qt_foundry_brackets(raw_primary)
-    display_name = zh_family or raw_primary
-    if zh_family and en_family and zh_family != en_family:
-        display_name = f"{zh_family} ({en_family})"
-
-    selector = qt_family
-    if style_name and style_name.lower() not in ("regular", "normal", "book", "roman"):
-        selector = f"{qt_family}::{style_name}"
-
+    name_info = _extract_face_name_info(tt, file_path, source, face_index=face_index)
     entry = FontEntry(
-        qt_family=qt_family,
-        display_name=display_name,
-        style=style_name,
-        selector=selector,
-        file_path=str(file_path),
+        qt_family=name_info.qt_family,
+        display_name=name_info.display_name,
+        style=name_info.style,
+        selector=name_info.selector,
+        file_path=name_info.file_path,
         source=source,
         supports_cjk=supports_cjk,
     )
@@ -172,32 +214,73 @@ def _extract_faces_from_ttfont(tt: TTFont, file_path: Path, source: str) -> tupl
 
 
 @lru_cache(maxsize=2048)
-def _inspect_font_file(file_path_str: str, mtime_ns: int, source: str) -> tuple[tuple[FontEntry, ...], frozenset[int]]:
+def _inspect_font_names(file_path_str: str, mtime_ns: int, source: str) -> tuple[_FontFaceNameInfo, ...]:
     _ = mtime_ns
     fp = Path(file_path_str)
-    entries: list[FontEntry] = []
-    all_cps: set[int] = set()
+    infos: list[_FontFaceNameInfo] = []
     try:
         if fp.suffix.lower() in (".ttc", ".otc"):
             ttc = TTCollection(fp, lazy=True)
             try:
-                for font in ttc.fonts[:8]:
-                    sub_entries, cps = _extract_faces_from_ttfont(font, fp, source)
-                    entries.extend(sub_entries)
-                    all_cps.update(cps)
+                for idx, font in enumerate(ttc.fonts[:8]):
+                    infos.append(_extract_face_name_info(font, fp, source, face_index=idx))
             finally:
                 ttc.close()
         else:
             tt = TTFont(fp, lazy=True)
             try:
-                sub_entries, cps = _extract_faces_from_ttfont(tt, fp, source)
-                entries.extend(sub_entries)
-                all_cps.update(cps)
+                infos.append(_extract_face_name_info(tt, fp, source, face_index=0))
+            finally:
+                tt.close()
+    except Exception as exc:
+        logger.debug("Skipping unreadable font name table %s: %s", fp, exc)
+    return tuple(infos)
+
+
+@lru_cache(maxsize=2048)
+def _inspect_font_faces(
+    file_path_str: str,
+    mtime_ns: int,
+    source: str,
+) -> tuple[tuple[FontEntry, frozenset[int]], ...]:
+    _ = mtime_ns
+    fp = Path(file_path_str)
+    faces: list[tuple[FontEntry, frozenset[int]]] = []
+    try:
+        if fp.suffix.lower() in (".ttc", ".otc"):
+            ttc = TTCollection(fp, lazy=True)
+            try:
+                for idx, font in enumerate(ttc.fonts[:8]):
+                    sub_entries, cps = _extract_faces_from_ttfont(font, fp, source, face_index=idx)
+                    fcps = frozenset(cps)
+                    for e in sub_entries:
+                        faces.append((e, fcps))
+            finally:
+                ttc.close()
+        else:
+            tt = TTFont(fp, lazy=True)
+            try:
+                sub_entries, cps = _extract_faces_from_ttfont(tt, fp, source, face_index=0)
+                fcps = frozenset(cps)
+                for e in sub_entries:
+                    faces.append((e, fcps))
             finally:
                 tt.close()
     except Exception as exc:
         logger.debug("Skipping unreadable font %s: %s", fp, exc)
-    return tuple(entries), frozenset(all_cps)
+    return tuple(faces)
+
+
+@lru_cache(maxsize=2048)
+def _inspect_font_file(file_path_str: str, mtime_ns: int, source: str) -> tuple[tuple[FontEntry, ...], frozenset[int]]:
+    faces = _inspect_font_faces(file_path_str, mtime_ns, source)
+    if not faces:
+        return (), frozenset()
+    entries = tuple(e for e, _ in faces)
+    all_cps: set[int] = set()
+    for _, fcps in faces:
+        all_cps.update(fcps)
+    return entries, frozenset(all_cps)
 
 
 def list_available_fonts(
@@ -281,47 +364,78 @@ def _find_font_codepoints(fonts_dir_str: str, fonts_dir_mtime_ns: int, target_no
     if not target_norm:
         return None
 
-    search_dirs: list[tuple[Path, str]] = []
-    if fonts_dir_str:
-        fdir = Path(fonts_dir_str)
-        if fdir.is_dir():
-            search_dirs.append((fdir, "project"))
-    for sdir in _system_font_dirs():
-        search_dirs.append((sdir, "system"))
+    with _FONT_LOOKUP_LOCK:
+        search_dirs: list[tuple[Path, str]] = []
+        if fonts_dir_str:
+            fdir = Path(fonts_dir_str)
+            if fdir.is_dir():
+                search_dirs.append((fdir, "project"))
+        for sdir in _system_font_dirs():
+            search_dirs.append((sdir, "system"))
 
-    matched_cps: Optional[frozenset[int]] = None
-    for base_dir, src_kind in search_dirs:
-        try:
-            candidates = list(base_dir.rglob("*")) if src_kind == "project" else list(base_dir.iterdir())
-        except OSError:
-            continue
-        for fp in candidates:
-            if not fp.is_file() or not fp.name.lower().endswith(FONT_EXTENSIONS):
-                continue
+        scanned_files: list[tuple[str, int, str, str, tuple[_FontFaceNameInfo, ...]]] = []
+        matched_target: Optional[tuple[str, int, str, int]] = None
+
+        # Pass 1a: Exact `qt_family` / `nameID(1, 16)` / `display_name` match (`project` -> `system`)
+        for base_dir, src_kind in search_dirs:
             try:
-                st = fp.stat()
+                candidates = list(base_dir.rglob("*")) if src_kind == "project" else list(base_dir.iterdir())
             except OSError:
                 continue
-            entries, cps = _inspect_font_file(str(fp), st.st_mtime_ns, src_kind)
-            for e in entries:
-                if (
-                    e.qt_family.casefold() == target_norm
-                    or target_norm in e.display_name.casefold()
-                    or fp.stem.casefold() == target_norm
-                ):
-                    matched_cps = cps
+            for fp in candidates:
+                if not fp.is_file() or not fp.name.lower().endswith(FONT_EXTENSIONS):
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                fp_str = str(fp)
+                face_infos = _inspect_font_names(fp_str, st.st_mtime_ns, src_kind)
+                scanned_files.append((fp_str, st.st_mtime_ns, src_kind, fp.stem.casefold(), face_infos))
+                for fi in face_infos:
+                    if target_norm in fi.exact_names:
+                        matched_target = (fp_str, st.st_mtime_ns, src_kind, fi.face_index)
+                        break
+                if matched_target is not None:
                     break
-            if matched_cps is not None:
+            if matched_target is not None:
                 break
-        if matched_cps is not None:
-            break
-    return matched_cps
+
+        # Pass 1b: Exact `fp.stem` match (`project` -> `system`) over already-scanned name tables
+        if matched_target is None:
+            for fp_str, mtime_ns, src_kind, stem_norm, face_infos in scanned_files:
+                if stem_norm == target_norm and face_infos:
+                    matched_target = (fp_str, mtime_ns, src_kind, 0)
+                    break
+
+        # Pass 2: Guarded prefix/substring fallback (`len >= 5`, preserving e.g. `HuiwenMincho-Plus` -> `HuiwenMincho-Plus-v2.1`)
+        if matched_target is None and len(target_norm) >= 5:
+            for fp_str, mtime_ns, src_kind, _stem_norm, face_infos in scanned_files:
+                for fi in face_infos:
+                    if fi.qt_family.casefold().startswith(target_norm) or target_norm in fi.display_name.casefold():
+                        matched_target = (fp_str, mtime_ns, src_kind, fi.face_index)
+                        break
+                if matched_target is not None:
+                    break
+
+        if matched_target is None:
+            return None
+
+        m_fp_str, m_mtime_ns, m_src_kind, m_face_idx = matched_target
+        _inspect_font_file(m_fp_str, m_mtime_ns, m_src_kind)
+        faces = _inspect_font_faces(m_fp_str, m_mtime_ns, m_src_kind)
+        if 0 <= m_face_idx < len(faces):
+            return faces[m_face_idx][1]
+        return faces[0][1] if faces else None
 
 
 def clear_font_catalog_cache() -> None:
     """Clear in-memory font file and font-family glyph lookup caches."""
-    _inspect_font_file.cache_clear()
-    _find_font_codepoints.cache_clear()
+    with _FONT_LOOKUP_LOCK:
+        _inspect_font_names.cache_clear()
+        _inspect_font_faces.cache_clear()
+        _inspect_font_file.cache_clear()
+        _find_font_codepoints.cache_clear()
 
 
 def check_missing_glyphs(font_family_or_selector: str, texts: str | Iterable[str]) -> list[str]:
@@ -345,7 +459,8 @@ def check_missing_glyphs(font_family_or_selector: str, texts: str | Iterable[str
             fdir_str = ""
             fdir_mtime_ns = 0
 
-    matched_cps = _find_font_codepoints(fdir_str, fdir_mtime_ns, target_norm)
+    with _FONT_LOOKUP_LOCK:
+        matched_cps = _find_font_codepoints(fdir_str, fdir_mtime_ns, target_norm)
     if matched_cps is None:
         return []
 

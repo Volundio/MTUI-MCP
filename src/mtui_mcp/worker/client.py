@@ -158,7 +158,7 @@ class MtuiWorkerClient:
             except Exception:
                 msg = err_body
             raise RuntimeError(f"MTUI Worker error ({action}): {msg}") from http_err
-        except urllib.error.URLError as url_err:
+        except (urllib.error.URLError, TimeoutError) as url_err:
             err_tail = "\n".join(self._stderr_ring)
             self.shutdown()
             raise RuntimeError(f"MTUI Worker connection lost during {action}: {url_err}\n{err_tail}") from url_err

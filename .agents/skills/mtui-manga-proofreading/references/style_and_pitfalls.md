@@ -14,7 +14,7 @@
 ### 1.2 判定原则
 1. **只看原图**：原字体相同，译文字体就保持一致；原字体变了，就跟着换。不要按“角色/分镜/口吻”去猜，同一角色在普通对白、内心独白、威压台词、抓狂吐槽之间会频繁换字体。
 2. **置信度分级**：`≥0.90` 锁定（推翻前必须先用 `mtui_inspect_region_visual` 找证据）；`0.84~0.90` 一般采纳；`<0.84` 或 `top1<0.68` 必须对照原图和相邻同款气泡后再决定。
-3. **粗体零漏检，同时防过粗误加**：原图笔画明显粗重，或**非 `ANTIQUE` 字系**且高置信度 `bold_prob ≥ 0.90`（即使两个模型在两类粗体之间分票），就**不能**留在 `FZHei-B01` + `bold=False`（换用原生粗字重字库，或改成 `FZHei-B01` + `bold=True`）。但有两条硬边界：① **`pred_family == ANTIQUE` 例外**：常规对白字库（`AnticCezannePro-DB`、`ShueiAntiStd-B`）因文件名带 `-DB`/`-B`，`bold_prob` 常达 `0.89~1.00`，严禁仅凭 `bold_prob` 盲目加粗，必须核对原图笔画确实显著粗于同页常规基线；② **`n_clean ≤ 2` 短框例外**（如 `っ!?`、`──っ!?`）：小字短框的 YuzuMarker 预测极易噪声漂移，无同页大字粗笔或 `raw_sw > 1.18x` 常规基线佐证时**禁止加粗**；确系粗体的小字（`fs ≤ 22px`）优先用原生 **`Source Han Sans SC::Medium`** / **`Source Han Sans SC::Bold`**（`bold=False`），避免 `FZHei-B01` 假粗在小字号下糊成一团。
+3. **粗体零漏检，同时防过粗误加**：原图笔画明显粗重，或**非 `ANTIQUE` 字系**且高置信度 `bold_prob ≥ 0.90`（即使两个模型在两类粗体之间分票），就**不能**留在 `FZHei-B01` + `bold=False`（换用原生粗字重字库，或改成 `FZHei-B01` + `bold=True`）。但有三条硬边界：① **`pred_family == ANTIQUE` 例外**：常规对白字库（`AnticCezannePro-DB`、`ShueiAntiStd-B`）因文件名带 `-DB`/`-B`，`bold_prob` 常达 `0.89~1.00`，严禁仅凭 `bold_prob` 盲目加粗，必须核对原图笔画确实显著粗于同页常规基线；② **`n_clean ≤ 2` 短框例外**（如 `っ!?`、`──っ!?`）：小字短框的 YuzuMarker 预测极易噪声漂移，无同页大字粗笔或 `raw_sw > 1.18x` 常规基线佐证时**禁止加粗**；确系粗体的小字（`fs ≤ 22px`）优先用原生 **`Source Han Sans SC::Medium`** / **`Source Han Sans SC::Bold`**（`bold=False`），避免 `FZHei-B01` 假粗在小字号下糊成一团；③ **`font_size ≥ 64px` 大字号合成假粗失效边界**（对应 `qt_synthetic_bold_dropped_large_size`）：Qt6 FreeType 离屏渲染在 `font_size ≥ 64px` 时会静默丢弃单字重字库（如 `FZHei-B01`、`LXGW WenKai*`、`Xiaolai`、`LiSu`）的 `bold=True` 合成加粗（退化回 `1.00x` 细笔画）！大字号重音/呐喊（`fs ≥ 64px`）需要粗体时，必须改用原生粗字重 **`Source Han Sans SC::Bold`**（或 `::Heavy`、`FZCuSong-B09`、`FZLanTingYuan-B-GBK`、`FZJianZhi-M23`，均设 `bold=False`）。
 4. **原生重字重与北魏楷书不叠假粗**：`FZCuSong-B09`、`FZLanTingYuan-B-GBK`、`FZJianZhi-M23`、`Arphic Tankuin Bold GB`、`DFZongYiW7-GB`、`DFFangYuanW7-GB`、`ZHSRXT2011-GB`、`XinYuGongCangSangTi`、`FZSongHei-B07`，所有 `::Bold` / `::Heavy` 选择器，以及 **`FZBeiWeiKaiShu-S19`**（刀刻碑楷笔画棱角密，叠 Qt 合成假粗会发胖堵死字怀），一律 `bold=False`（原生重字重叠假粗报 `inherently_heavy_font_bolded` error，`FZBeiWeiKaiShu-S19` 叠假粗报 warning；此外 `FZZhunYuan-M02 + bold=True` 报 `unjustified_faux_bold` error）。
 5. **窄条纯假名拉伸与薄竖笔防误判粗宋**：YuzuMarker 4x 推理遵循上游训练时的正方形拉伸（`_crop_exact_data_py` 不改 padding），极端细长纯假名短框（`n_clean ≤ 3`、长宽比 `≥ 3.5`、短边 `≤ 44px` 归一化尺度）或薄竖笔气泡（实测竖笔半宽 `stem_hw < 2.45px` 归一化尺度）容易被误判为 `FZCuSong-B09` 或高置信异字系。遇到带 `[NARROW-KANA-STRETCH]` / `[THIN-STEM]` 标记的自检卡或降级 `warning` 时不锁定 `≥0.90`，须 1:1 核对原图：常规黑体/アンチック假名保持 `FZHei-B01`，仅原图确系明朝才改 `FZYaSong-DB-GBK`（确认真粗明朝才用 `FZCuSong-B09`）。
 
@@ -30,7 +30,7 @@
 | **`REISHO`** 隶书 | `A-OTF-Reisho101Std-Medium`、`A-OTF-LikureiStd-Regular`、`DCHoLeiShoStd-W3`、`FOT-HoureiStd-EB` | `Reisho101` / `Likurei`：**`LiSu`（`False`）**<br>特粗 `HoureiStd-EB`：**`LiSu`（`True`）** | 蚕头燕尾、扁方结构，常见于神谕、咏唱、一本正经的冷面吐槽。竖排双标点写 ASCII `!?` / `!!`，走 `tcy`，避免 `⁉` 缺字 |
 | **`POP_CHISEL`** 刀切楔形 | `FOT-ComicReggaeStd-B`、`FOT-ReggaeStd-B`、`A-OTF-TakeStd-Bold`、`DFSoGeiStd-W5/W7` | **`FZJianZhi-M23`（`False`）**；直角方黑/综艺体 `DFSoGei`：**`ZHSRXT2011-GB`（`False`，`张海山锐谐体.ttf`）** | 常见于震惊、质问、炸毛吐槽。`FZJianZhi-M23` 与 `ZHSRXT2011-GB` 一律 `bold=False`（禁止叠假粗） |
 | **`KYOKASHO_PEN`** 教科书体 / 波浪 / 细竹签 | `A-OTF-KyokaICAPro-*`、`G-OTF-G*KyokaICA*`、`G-OTF-GHitujyun*`（森泽教科书体 / 笔顺体）、`FOT-ComicMysteryStd-DB`、`A-OTF-TakeStd-Light` | 教科书体 / 温柔告白 / 书信独白（`KyokaICA` / `Hitujyun`）：默认 **`LXGW WenKai::Medium`（`False`）**，明确 `-Regular`/`-Light`/`-L` 纤细体用 **`LXGW WenKai`（`False`）**<br>`ComicMystery`（惊悚、威吓、波浪笔触）：**`LXGW WenKai::Medium`（`True`）**<br>`TakeStd-Light`（极细、脱力、泪崩）：**`Xiaolai`（`False`）** | `KyokaICA` / `Hitujyun` 是日文手写楷笔教科书体，不要误划入圆体 `FZZhunYuan-M02`；若 Top-3 同时混有 `UDDigiKyokasho` 且教科书体占比 `<0.70`，先 1:1 核验是否为常规 `ANTIQUE`。粗的 `Take-Bold` 走 `POP_CHISEL`，细的 `Take-Light` 走这里 |
-| **`KAKU_GOTHIC`** 粗黑 / 重黑 | `A-OTF-KakuminPro-Bold`、`A-OTF-ShinGo*-Bold/Heavy`、`A-OTF-UDShinGo*-Bold`、`RoBrushStd-UB` | `KakuminPro-Bold` 重音强调（`fs ≥ 22px`）：**`FZHei-B01`（`True`）**<br>`ShinGo-Bold/Heavy` 坚定 / 咆哮：**`Source Han Sans SC::Bold` / `::Heavy`（`False`）**<br>确系粗体的极小字（`fs ≤ 22px`）：优先原生 **`Source Han Sans SC::Medium` / `::Bold`（`False`）** | 不要漏留在 `FZHei-B01::Regular`（对应 `yuzumarker_bold_mismatch`），不要对 `::Bold`/`::Heavy` 再叠 `bold=True`，也不要给未证实粗笔画的 `≤2` 字小泡硬开 `FZHei-B01 + bold=True` |
+| **`KAKU_GOTHIC`** 粗黑 / 重黑 | `A-OTF-KakuminPro-Bold`、`A-OTF-ShinGo*-Bold/Heavy`、`A-OTF-UDShinGo*-Bold`、`RoBrushStd-UB` | `KakuminPro-Bold` 重音强调（`22px ≤ fs < 64px`）：**`FZHei-B01`（`True`）**（`fs ≥ 64px` 自动路由至 **`Source Han Sans SC::Bold`（`False`）**）<br>`ShinGo-Bold/Heavy` 坚定 / 咆哮：**`Source Han Sans SC::Bold` / `::Heavy`（`False`）**<br>确系粗体的极小字（`fs ≤ 22px`）：优先原生 **`Source Han Sans SC::Medium` / `::Bold`（`False`）** | 不要漏留在 `FZHei-B01::Regular`（对应 `yuzumarker_bold_mismatch`），不要对 `::Bold`/`::Heavy` 再叠 `bold=True`，`fs ≥ 64px` 勿用单字重 `bold=True`，也不要给未证实粗笔画的 `≤2` 字小泡硬开 `FZHei-B01 + bold=True` |
 
 > 本地字库样张：[local_font_specimens.png](local_font_specimens.png)。样张里还有 `HYJinKaiJ`（冷峻劲楷）、`HuiwenMincho-Plus`（怪谈老铅字明朝）、`DFPRareBook-Willow`（古籍体）、`Resource Han Rounded CN` 等备选字库。映射表没有覆盖、但原图风格明显相符时，可以对照样张选用，并在 `run_log.md` 里写明理由。
 
@@ -80,7 +80,7 @@
 文字直接压在原画上，笔画下面的像素必须由模型重建，做不到物理上零改动。目标是**把破坏面积和违和感降到最小**：
 1. **紧贴文字的遮罩**：`mtui_edit_mask_and_inpaint(..., tight_halo_rects=[[x1,y1,x2,y2]], inpaint_method="neural")`，只覆盖字的墨芯加描边光晕（外扩 +2~3px）。不要传宽大的 `add_rects`。个别漏擦的振假名或标点，只做极小范围的点补。
 2. **纹理接续**：框外一律用 `neural`（`lama_large`），禁止用 `solid_fill` 或 `telea`。
-3. **嵌字遮瑕**：译文尽量顺着原文的轨迹排布，配 `stroke_width=0.22~0.28` 的白描边，自然盖住修补接缝。
+3. **嵌字遮瑕与细竖线描边防丢失**：译文尽量顺着原文的轨迹排布，配 `stroke_width=0.22~0.28` 的白描边，自然盖住修补接缝。带描边的小字号区域（`stroke_width ≥ 0.15` 且 `fs ≤ 26px`，或框外 `stroke_width ≥ 0.20` 且 `fs ≤ 32px`）含极细破折号 `│` / `︱` 时，亚像素竖干灰度 `<128` 可能导致合成器漏画白描边（对应 `thin_dash_stroke_dropout_risk` warning）：复核若白描边断裂，可对该片段用 `richtext.v1` 设 `transform.scaleX=1.6` 或改用粗竖线 `┃┃`（`U+2503`）。
 4. **验收**：重点看 `verify-crops` 三联图的中间栏 `INPAINTED`。已删除的区域要确认已经 `restore_artwork`（对应 `[ORPHAN-MASK]`、`frameless_overmasked_artwork`、`frameless_artwork_scar`）。
 
 ---
@@ -98,7 +98,8 @@
 
 ---
 
-## 5. 缺字（零轮廓伪码位）与引号
+## 5. 缺字（零轮廓伪码位）、坏字形与引号
 - `文鼎古印体.ttf`（`Arphic Tankuin Bold GB`）里的 `﹁﹂︻︼︵︶︽︾︿﹀︴︱`，以及 `SoukouMincho-SC.ttf` 里的 `—·‼⁉`，虽然在 `cmap` 里有，但字形轮廓数为 0。`方正粗宋_GBK.ttf` 和 `方正兰亭圆_GBK_粗.ttf` 缺 `︙` / `・`。
 - `font_catalog.py` 会通过 `loca` 拦截这类伪码位，`project_store.py` 保存时会为缺失的标点自动注入同风格字库的内联 `fontFamily` 回退。复核时确认 `missing_font_glyphs == 0` 即可。
+- **字库坏字形注意**：`文鼎古印体.ttf`（`Arphic Tankuin Bold GB`）的汉字 **`输`（`U+8F93`）**虽有非零轮廓，但右半偏旁存在光栅残损；古印体台词遇到“认输 / 输了”等词时，建议自然润色替换（如“落败 / 败北 / 栽了”）或在 `verify-crops` 1:1 核对字形完整度（切勿单字强插现代宋体以免风格割裂）。
 - 引号要忠实于原图：单引号 `「…」` 对应竖排 `﹁…﹂`，双空心框 `『…』` 对应 `﹃…﹄`。

@@ -45,7 +45,9 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -874,407 +876,8 @@ def cmd_raw_fonts(chapter_dir: Path, out_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Cusp-Bisector Multi-Lobe Split & Closed-Loop Orthogonal Ink Centering
+# 3. Perspective Quad World Projection & Closed-Loop Bubble Centering Wrapper
 # ---------------------------------------------------------------------------
-
-
-def detect_all_concave_cusps(sub_mask: np.ndarray, pts_arr: np.ndarray) -> list[tuple[int, np.ndarray, float]]:
-    """Detect ALL inward concavity cusps along an external contour (even when multiple cusps share one convex-hull pocket)."""
-    n = len(pts_arr)
-    sh, sw = sub_mask.shape
-    depths = np.zeros(n, dtype=np.float32)
-    bisectors = np.zeros((n, 2), dtype=np.float32)
-
-    for k in (10, 18, 28):
-        if n <= 2 * k + 5:
-            continue
-        p_prev = np.roll(pts_arr, k, axis=0).astype(np.float32)
-        p_next = np.roll(pts_arr, -k, axis=0).astype(np.float32)
-        p_cur = pts_arr.astype(np.float32)
-
-        mid = 0.5 * (p_prev + p_next)
-        va = p_prev - p_cur
-        vb = p_next - p_cur
-        la = np.hypot(va[:, 0], va[:, 1]) + 1e-6
-        lb = np.hypot(vb[:, 0], vb[:, 1]) + 1e-6
-        v_sum = (va / la[:, None]) + (vb / lb[:, None])
-        v_norm = np.hypot(v_sum[:, 0], v_sum[:, 1])
-
-        chord = p_next - p_prev
-        clen = np.hypot(chord[:, 0], chord[:, 1]) + 1e-6
-        perp_d = np.abs(chord[:, 0] * (p_prev[:, 1] - p_cur[:, 1]) - (p_prev[:, 0] - p_cur[:, 0]) * chord[:, 1]) / clen
-
-        for i in range(n):
-            if perp_d[i] < 2.2 or v_norm[i] < 0.25:
-                continue
-            out_dir = v_sum[i] / v_norm[i]
-            in_dir = -out_dir
-            ox, oy = int(round(p_cur[i, 0] + 4.0 * out_dir[0])), int(round(p_cur[i, 1] + 4.0 * out_dir[1]))
-            ix, iy = int(round(p_cur[i, 0] + 4.0 * in_dir[0])), int(round(p_cur[i, 1] + 4.0 * in_dir[1]))
-            mx, my = int(round(mid[i, 0])), int(round(mid[i, 1]))
-            out_black = (not (0 <= ox < sw and 0 <= oy < sh)) or (sub_mask[oy, ox] == 0)
-            mid_black = (not (0 <= mx < sw and 0 <= my < sh)) or (sub_mask[my, mx] == 0)
-            in_white = (0 <= ix < sw and 0 <= iy < sh) and (sub_mask[iy, ix] > 0)
-            if out_black and mid_black and in_white and perp_d[i] > depths[i]:
-                depths[i] = perp_d[i]
-                bisectors[i] = in_dir
-
-    cusps = []
-    win = 12
-    for i in range(n):
-        if depths[i] < 2.5:
-            continue
-        idxs = [(i + d) % n for d in range(-win, win + 1)]
-        if depths[i] >= np.max(depths[idxs]) and (i == min(j for j in idxs if depths[j] == depths[i])):
-            cusps.append((i, bisectors[i], float(depths[i])))
-    return cusps
-
-
-def split_multilobe_cusp_bisector(comp_mask: np.ndarray, reg_pts: list[tuple[float, float]]) -> np.ndarray:
-    """Split connected multi-lobe speech bubbles along true waist necks guided by cusp inward angle bisectors."""
-    ys_all, xs_all = np.nonzero(comp_mask > 0)
-    if xs_all.size < 80:
-        return comp_mask
-    pad_b = 4
-    x0, x1 = max(0, int(xs_all.min())), min(comp_mask.shape[1], int(xs_all.max()) + 1)
-    y0, y1 = max(0, int(ys_all.min())), min(comp_mask.shape[0], int(ys_all.max()) + 1)
-
-    sub_raw = np.pad(comp_mask[y0:y1, x0:x1], pad_b, mode="constant", constant_values=0)
-    local_pts = [(cx - x0 + pad_b, cy - y0 + pad_b) for cx, cy in reg_pts]
-    sh, sw = sub_raw.shape
-
-    # Strip outward triangular speech pointer tails FIRST so pointer armpits are never mistaken for waist cusps
-    kern_tail = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    sub = cv2.morphologyEx(sub_raw, cv2.MORPH_OPEN, kern_tail)
-    if any(sub[max(0, min(sh - 1, int(round(cy)))), max(0, min(sw - 1, int(round(cx))))] == 0 for cx, cy in local_pts):
-        sub = sub_raw.copy()
-
-    contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        return comp_mask
-    cnt = max(contours, key=cv2.contourArea)
-    n_cnt = len(cnt)
-    if n_cnt < 40:
-        return comp_mask
-
-    pts_arr = cnt[:, 0, :]
-    cusps = detect_all_concave_cusps(sub, pts_arr)
-    if not cusps:
-        return comp_mask
-
-    cusp_idxs = np.array([c[0] for c in cusps], dtype=np.int32)
-    seeds_arr = np.array(local_pts, dtype=np.float32)
-    target_idxs = np.unique(np.concatenate([np.arange(0, n_cnt, 3), cusp_idxs]))
-
-    cands = []
-    for f_idx, in_bis, _ in cusps:
-        p1 = pts_arr[f_idx].astype(np.float32)
-        for j_idx in target_idxs:
-            j_idx = int(j_idx)
-            if min(abs(f_idx - j_idx), n_cnt - abs(f_idx - j_idx)) < 35:
-                continue
-            p2 = pts_arr[j_idx].astype(np.float32)
-            dv = p2 - p1
-            clen = float(np.hypot(dv[0], dv[1]))
-            if clen < 14.0 or clen > 295.0:
-                continue
-            d_unit = dv / clen
-            dot1 = float(d_unit[0] * in_bis[0] + d_unit[1] * in_bis[1])
-            if dot1 < 0.52:
-                continue
-
-            rel = seeds_arr - p1[None, :]
-            cross = dv[0] * rel[:, 1] - dv[1] * rel[:, 0]
-            if not (np.any(cross > 0) and np.any(cross < 0)):
-                continue
-            t_proj = np.clip((rel[:, 0] * dv[0] + rel[:, 1] * dv[1]) / (clen * clen), 0.0, 1.0)
-            proj = p1[None, :] + t_proj[:, None] * dv[None, :]
-            if float(np.hypot(seeds_arr[:, 0] - proj[:, 0], seeds_arr[:, 1] - proj[:, 1]).min()) < 18.0:
-                continue
-
-            n_samp = int(clen) + 1
-            xs = np.linspace(p1[0], p2[0], n_samp).astype(int)
-            ys = np.linspace(p1[1], p2[1], n_samp).astype(int)
-            if n_samp > 8 and float(np.mean(sub[ys[3:-3], xs[3:-3]] > 0)) < 0.92:
-                continue
-
-            best_opp_bonus = 1.0
-            for c2_idx, bis2, _ in cusps:
-                if c2_idx != f_idx and min(abs(j_idx - c2_idx), n_cnt - abs(j_idx - c2_idx)) <= 10:
-                    if float((-d_unit[0]) * bis2[0] + (-d_unit[1]) * bis2[1]) >= 0.40:
-                        best_opp_bonus = min(best_opp_bonus, 0.58)
-
-            score = (clen / (dot1 ** 1.6)) * best_opp_bonus
-            cands.append((score, (int(round(p1[0])), int(round(p1[1]))), (int(round(p2[0])), int(round(p2[1])))))
-
-    cands.sort(key=lambda x: x[0])
-    work = sub_raw.copy()
-
-    def seed_labels(mask_img: np.ndarray) -> list[int]:
-        _, l_img = cv2.connectedComponents(mask_img, connectivity=4)
-        return [
-            int(l_img[max(0, min(sh - 1, int(round(cy)))), max(0, min(sw - 1, int(round(cx))))])
-            for cx, cy in local_pts
-        ]
-
-    for _, p1, p2 in cands:
-        cur_s = seed_labels(work)
-        prev_k = len(set(cur_s) - {0})
-        if prev_k >= len(local_pts):
-            break
-        dv = np.array([p2[0] - p1[0], p2[1] - p1[1]], dtype=np.float32)
-        L = float(np.hypot(dv[0], dv[1])) + 1e-6
-        q1 = (int(round(p1[0] - 2.5 * dv[0] / L)), int(round(p1[1] - 2.5 * dv[1] / L)))
-        q2 = (int(round(p2[0] + 2.5 * dv[0] / L)), int(round(p2[1] + 2.5 * dv[1] / L)))
-
-        thin = work.copy()
-        cv2.line(thin, q1, q2, 0, thickness=4)
-        new_s = seed_labels(thin)
-        new_k = len(set(new_s) - {0})
-        if 0 not in new_s and new_k > prev_k:
-            buf = work.copy()
-            cv2.line(buf, q1, q2, 0, thickness=8)
-            buf_s = seed_labels(buf)
-            work = buf if (0 not in buf_s and len(set(buf_s) - {0}) == new_k) else thin
-
-    out = comp_mask.copy()
-    out[y0:y1, x0:x1] = work[pad_b : sh - pad_b, pad_b : sw - pad_b]
-    return out
-
-
-def strip_pointer_tails(lobe_mask: np.ndarray) -> np.ndarray:
-    """Amputate narrow outward speech pointer tails while keeping flat walls, curved arcs, and inward spikes."""
-    ys_all, xs_all = np.nonzero(lobe_mask > 0)
-    if xs_all.size < 100:
-        return lobe_mask
-    pad_b = 3
-    x0, x1 = max(0, int(xs_all.min())), min(lobe_mask.shape[1], int(xs_all.max()) + 1)
-    y0, y1 = max(0, int(ys_all.min())), min(lobe_mask.shape[0], int(ys_all.max()) + 1)
-    sub = np.pad(lobe_mask[y0:y1, x0:x1], pad_b, mode="constant", constant_values=0)
-    dist = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
-    max_d = float(dist.max())
-    if max_d < 12.0:
-        return lobe_mask
-    r = max(4, min(14, int(round(0.22 * max_d))))
-    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    opened = cv2.morphologyEx(sub, cv2.MORPH_OPEN, kern)
-    if int(opened.sum()) < 150:
-        return lobe_mask
-    num_b, b_l, b_s, _ = cv2.connectedComponentsWithStats(opened, connectivity=4)
-    if num_b > 1:
-        best = 1 + int(np.argmax(b_s[1:, cv2.CC_STAT_AREA]))
-        opened = (b_l == best).astype(np.uint8)
-    out = np.zeros_like(lobe_mask)
-    sh, sw = sub.shape
-    out[y0:y1, x0:x1] = opened[pad_b : sh - pad_b, pad_b : sw - pad_b]
-    return out
-
-
-def _run_span_1d(arr_1d: np.ndarray, ref_idx: int) -> tuple[int, int] | None:
-    padded = np.concatenate(([0], arr_1d, [0]))
-    diffs = np.diff(padded)
-    starts = np.nonzero(diffs == 1)[0]
-    ends = np.nonzero(diffs == -1)[0] - 1
-    if starts.size == 0:
-        return None
-    for s, e in zip(starts, ends):
-        if s <= ref_idx <= e and (e - s) >= 6:
-            return int(s), int(e)
-    best = int(np.argmax(ends - starts))
-    if (ends[best] - starts[best]) >= 6:
-        return int(starts[best]), int(ends[best])
-    return None
-
-
-def _safe_clamp(val: float, min_neg_room: float, min_pos_room: float, floor_px: float) -> float:
-    lo = -(min_neg_room - floor_px)
-    hi = +(min_pos_room - floor_px)
-    if lo > hi:
-        return 0.5 * (min_pos_room - min_neg_room)
-    return float(min(max(val, lo), hi))
-
-
-def fill_small_interior_holes(mask: np.ndarray, max_hole_area: int = 500) -> np.ndarray:
-    """Fill tiny interior dark specks/pinholes inside a white bubble BEFORE morphological opening
-    so a 1px speck never gets enlarged into a 30px crater by MORPH_OPEN."""
-    inv = (mask == 0).astype(np.uint8)
-    num_l, lbls, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
-    if num_l <= 2:
-        return mask
-    out = mask.copy()
-    h, w = mask.shape
-    for cid in range(1, num_l):
-        x0, y0, bw, bh, area = stats[cid]
-        if area <= max_hole_area and x0 > 0 and y0 > 0 and (x0 + bw) < w and (y0 + bh) < h:
-            out[lbls == cid] = 1
-    return out
-
-
-def gestalt_complete_lobe(lobe_mask: np.ndarray, real_comp_mask: np.ndarray) -> np.ndarray:
-    """Reconstruct each multi-lobe bubble's complete underlying oval via `cv2.fitEllipse` on its unclipped outer curved arc
-    (`(E_k ∪ bm_k) ∩ real_comp_mask`), restoring the cap sliced off by straight waist-split chords."""
-    clean_lobe = fill_small_interior_holes(lobe_mask)
-    clean_real = fill_small_interior_holes(real_comp_mask)
-    bm = strip_pointer_tails(clean_lobe)
-    if np.array_equal(lobe_mask, real_comp_mask):
-        return bm
-
-    contours, _ = cv2.findContours(bm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        return bm
-    cnt = max(contours, key=cv2.contourArea)[:, 0, :]
-    dist_to_real_wall = cv2.distanceTransform(clean_real, cv2.DIST_L2, 3)
-
-    ys_r, xs_r = np.nonzero(clean_real > 0)
-    rx0, rx1, ry0, ry1 = int(xs_r.min()), int(xs_r.max()), int(ys_r.min()), int(ys_r.max())
-
-    arc_pts = []
-    for x, y in cnt:
-        if dist_to_real_wall[y, x] > 4.5:
-            continue
-        if (abs(x - rx0) <= 3 and np.sum(clean_real[:, rx0 : rx0 + 4]) > 45) or \
-           (abs(x - rx1) <= 3 and np.sum(clean_real[:, max(0, rx1 - 3) : rx1 + 1]) > 45) or \
-           (abs(y - ry0) <= 3 and np.sum(clean_real[ry0 : ry0 + 4, :]) > 45) or \
-           (abs(y - ry1) <= 3 and np.sum(clean_real[max(0, ry1 - 3) : ry1 + 1, :]) > 45):
-            continue
-        arc_pts.append([float(x), float(y)])
-
-    if len(arc_pts) < 25:
-        return bm
-    try:
-        (ecx, ecy), (ma, MA), angle = cv2.fitEllipse(np.array(arc_pts, dtype=np.float32))
-    except cv2.error:
-        return bm
-    ys_b, xs_b = np.nonzero(bm > 0)
-    bw, bh = float(xs_b.max() - xs_b.min()), float(ys_b.max() - ys_b.min())
-    if ma <= 10 or MA <= 10 or MA > 2.2 * max(bw, bh) or ma > 1.8 * max(bw, bh):
-        return bm
-    ell_mask = np.zeros_like(bm)
-    cv2.ellipse(ell_mask, ((ecx, ecy), (ma, MA), angle), 1, thickness=-1)
-    dist_from_bm = cv2.distanceTransform((bm == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    completed = ((bm > 0) | ((ell_mask > 0) & (dist_from_bm <= 55.0))).astype(np.uint8) & clean_real
-    return strip_pointer_tails(completed)
-
-
-def compute_orthogonal_equal_margin_center(
-    raw_lobe_mask: np.ndarray,
-    real_comp_mask: np.ndarray,
-    hard_safe_mask: np.ndarray,
-    ink_mask: np.ndarray,
-    cur_cx: float,
-    cur_cy: float,
-    fs: float = 26.0,
-    has_trailing_light_punct: bool = False,
-) -> tuple[float, float] | None:
-    """Gestalt Oval Completion + Full-Ink P2 Rectangular-Corner 5-Iteration 2D Fixed-Point Centering."""
-    gm = gestalt_complete_lobe(raw_lobe_mask, real_comp_mask)
-    hs_clean = fill_small_interior_holes(hard_safe_mask, max_hole_area=120)
-    iys0, ixs0 = np.nonzero(ink_mask > 0)
-    if ixs0.size < 15:
-        return None
-
-    h, w = gm.shape
-    iy_min0, iy_max0 = int(iys0.min()), int(iys0.max())
-    ix_min0, ix_max0 = int(ixs0.min()), int(ixs0.max())
-
-    dx, dy = 0.0, 0.0
-    for _ in range(5):
-        sx_min = max(0, min(w - 1, int(round(ix_min0 + dx))))
-        sx_max = max(0, min(w - 1, int(round(ix_max0 + dx))))
-        sy_min = max(0, min(h - 1, int(round(iy_min0 + dy))))
-        sy_max = max(0, min(h - 1, int(round(iy_max0 + dy))))
-
-        ref_x = int(round(0.5 * (sx_min + sx_max)))
-        pls, prs = [], []
-        for y_row in range(sy_min, sy_max + 1):
-            sp = _run_span_1d(gm[y_row, :], ref_x)
-            if sp is not None:
-                pls.append(float(sx_min - sp[0]))
-                prs.append(float(sp[1] - sx_max))
-        if len(pls) >= 4:
-            eff_L = 0.88 * float(np.percentile(pls, 2)) + 0.12 * float(np.median(pls))
-            eff_R = 0.88 * float(np.percentile(prs, 2)) + 0.12 * float(np.median(prs))
-            dx += 0.5 * (eff_R - eff_L)
-
-        h_pl, h_pr = [], []
-        for y_row in range(sy_min, sy_max + 1):
-            sp = _run_span_1d(hs_clean[y_row, :], ref_x)
-            if sp is not None:
-                h_pl.append(float((ix_min0 + dx) - sp[0]))
-                h_pr.append(float(sp[1] - (ix_max0 + dx)))
-        if h_pl and h_pr:
-            dx += _safe_clamp(0.0, float(np.percentile(h_pl, 2)), float(np.percentile(h_pr, 2)), 14.0)
-
-        sx_min = max(0, min(w - 1, int(round(ix_min0 + dx))))
-        sx_max = max(0, min(w - 1, int(round(ix_max0 + dx))))
-
-        ref_y = int(round(0.5 * (sy_min + sy_max)))
-        pts_t, pts_b = [], []
-        for x_col in range(sx_min, sx_max + 1):
-            sp = _run_span_1d(gm[:, x_col], ref_y)
-            if sp is not None:
-                pts_t.append(float(sy_min - sp[0]))
-                pts_b.append(float(sp[1] - sy_max))
-        if len(pts_t) >= 4:
-            eff_T = 0.55 * float(np.percentile(pts_t, 10)) + 0.45 * float(np.median(pts_t))
-            eff_B = 0.55 * float(np.percentile(pts_b, 10)) + 0.45 * float(np.median(pts_b))
-            dy += 0.5 * (eff_B - eff_T)
-
-        h_pt, h_pb = [], []
-        for x_col in range(sx_min, sx_max + 1):
-            sp = _run_span_1d(hs_clean[:, x_col], ref_y)
-            if sp is not None:
-                h_pt.append(float((iy_min0 + dy) - sp[0]))
-                h_pb.append(float(sp[1] - (iy_max0 + dy)))
-        if h_pt and h_pb:
-            dy += _safe_clamp(0.0, float(np.percentile(h_pt, 2)), float(np.percentile(h_pb, 2)), 16.0)
-
-    return round(cur_cx + dx, 1), round(cur_cy + dy, 1)
-
-
-def _estimate_empty_lobe_center(raw_lobe_mask: np.ndarray, reg: dict) -> tuple[float, float] | None:
-    """Pre-render fallback when rendered result ink is unavailable: uses synthetic text block dimensions."""
-    body_mask = strip_pointer_tails(raw_lobe_mask)
-    ys_all, xs_all = np.nonzero(body_mask > 0)
-    if xs_all.size < 150:
-        return None
-    h, w = body_mask.shape
-    cx, cy = float(np.median(xs_all)), float(np.median(ys_all))
-
-    tr = str(reg.get("translation", "")).replace("[BR]", "\n")
-    cols = [c for c in tr.split("\n") if c.strip()] or ["汉"]
-    fs = float(reg.get("font_size") or 26)
-    est_w = max(fs, len(cols) * fs * 1.05)
-    est_h = max(fs * 1.5, max(len(c) for c in cols) * fs * 1.0)
-
-    for _ in range(2):
-        x1 = max(0, int(round(cx - 0.5 * est_w)))
-        x2 = min(w - 1, int(round(cx + 0.5 * est_w)))
-        pts_t, pts_b = [], []
-        for x in range(x1, x2 + 1):
-            sp = _run_span_1d(body_mask[:, x], int(round(cy)))
-            if sp:
-                pts_t.append((cy - 0.5 * est_h) - sp[0])
-                pts_b.append(sp[1] - (cy + 0.5 * est_h))
-        if len(pts_t) >= 3:
-            et = 0.65 * float(np.percentile(pts_t, 15)) + 0.35 * float(np.median(pts_t))
-            eb = 0.65 * float(np.percentile(pts_b, 15)) + 0.35 * float(np.median(pts_b))
-            cy += 0.5 * (eb - et)
-
-        y1 = max(0, int(round(cy - 0.5 * est_h)))
-        y2 = min(h - 1, int(round(cy + 0.5 * est_h)))
-        pls, prs = [], []
-        for y in range(y1, y2 + 1):
-            sp = _run_span_1d(body_mask[y, :], int(round(cx)))
-            if sp:
-                pls.append((cx - 0.5 * est_w) - sp[0])
-                prs.append(sp[1] - (cx + 0.5 * est_w))
-        if len(pls) >= 3:
-            el = 0.70 * float(np.percentile(pls, 12)) + 0.30 * float(np.median(pls))
-            er = 0.70 * float(np.percentile(prs, 12)) + 0.30 * float(np.median(prs))
-            cx += 0.5 * (er - el)
-
-    return round(cx, 1), round(cy, 1)
 
 
 def _is_perspective_quad(val: object) -> bool:
@@ -1325,110 +928,11 @@ def _perspective_quad_world_bbox(r: dict) -> tuple[float, float, float, float] |
 
 
 def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """Return `{region_index: (lobe_mask, real_unsplit_bubble_mask)}` for all white-bubble vertical regions on a page."""
-    h, w = inp_gray.shape
-    sealed = cv2.dilate((inp_gray < 225).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1)
-    _, cc_l, cc_s, _ = cv2.connectedComponentsWithStats((sealed == 0).astype(np.uint8), connectivity=4)
+    """Delegate white-bubble lobe partitioning to `mtui_mcp.bubble_centering.partition_page_white_bubbles`."""
+    _ensure_repo_src_on_path()
+    from mtui_mcp.bubble_centering import partition_page_white_bubbles as _partition_impl
 
-    cc_map: dict[int, list[int]] = {}
-    rc_map: dict[int, tuple[float, float]] = {}
-    for i, r in enumerate(regs):
-        if str(r.get("direction", "")).lower().startswith("h") or not r.get("center"):
-            continue
-        # Skip intentionally tilted regions (|angle| >= 3.0°) or 4-point perspective-quad regions
-        if abs(float(r.get("angle", 0.0) or 0.0)) >= 3.0:
-            continue
-        if _is_perspective_quad(r.get("white_frame_quad_local")) or _is_perspective_quad(r.get("render_box_quad_local")):
-            continue
-        cx, cy = float(r["center"][0]), float(r["center"][1])
-        ix, iy = max(0, min(w - 1, int(round(cx)))), max(0, min(h - 1, int(round(cy))))
-        if inp_gray[iy, ix] < 235:
-            continue
-        lbl = int(cc_l[iy, ix])
-        if lbl == 0:
-            continue
-        x0, y0, bw, bh, area = cc_s[lbl]
-        edges = int(x0 <= 2) + int(y0 <= 2) + int(x0 + bw >= w - 2) + int(y0 + bh >= h - 2)
-        if area <= 0.22 * w * h and edges < 3:
-            rc_map[i] = (cx, cy)
-            cc_map.setdefault(lbl, []).append(i)
-
-    lobe_by_ri: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-    for lbl, ridxs in cc_map.items():
-        cm = (cc_l == lbl).astype(np.uint8)
-        if len(ridxs) == 1:
-            lobe_by_ri[ridxs[0]] = (cm, cm)
-        else:
-            sm = split_multilobe_cusp_bisector(cm, [rc_map[ri] for ri in ridxs])
-            _, sl = cv2.connectedComponents(sm, connectivity=4)
-            groups: dict[int, list[int]] = {}
-            for ri in ridxs:
-                cx, cy = rc_map[ri]
-                k = int(sl[int(round(cy)), int(round(cx))])
-                if k > 0:
-                    groups.setdefault(k, []).append(ri)
-            for k, sub in groups.items():
-                if len(sub) == 1:
-                    lobe_by_ri[sub[0]] = ((sl == k).astype(np.uint8), cm)
-    return lobe_by_ri
-
-
-def build_region_hard_safe_mask(real_comp_mask: np.ndarray, excl_inks: dict[int, np.ndarray], ri: int, gap_px: int = 14) -> np.ndarray:
-    other = np.zeros_like(real_comp_mask)
-    for k, m in excl_inks.items():
-        if k != ri:
-            other |= m
-    if not np.any(other):
-        return real_comp_mask
-    ys, xs = np.nonzero(other > 0)
-    pad = gap_px + 2
-    x0, x1 = max(0, int(xs.min()) - pad), min(real_comp_mask.shape[1], int(xs.max()) + pad + 1)
-    y0, y1 = max(0, int(ys.min()) - pad), min(real_comp_mask.shape[0], int(ys.max()) + pad + 1)
-    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap_px + 1, 2 * gap_px + 1))
-    dil = cv2.dilate(other[y0:y1, x0:x1], kern)
-    safe = real_comp_mask.copy()
-    safe[y0:y1, x0:x1] = safe[y0:y1, x0:x1] & (dil == 0).astype(np.uint8)
-    return safe
-
-
-def assign_exclusive_page_ink_masks(ink_full: np.ndarray, regs: list[dict]) -> dict[int, np.ndarray]:
-    """Partition `ink_full` mutually exclusively among regions using each region's layout box around `center`."""
-    ys, xs = np.nonzero(ink_full > 0)
-    if xs.size == 0 or not regs:
-        return {}
-    boxes = []
-    valid_ris = []
-    for i, r in enumerate(regs):
-        if not r.get("center"):
-            continue
-        cx, cy = float(r["center"][0]), float(r["center"][1])
-        tr = str(r.get("translation", "")).replace("[BR]", "\n")
-        cols = [c for c in tr.split("\n") if c] or ["汉"]
-        fs = float(r.get("font_size") or 26)
-        ls = float(r.get("line_spacing") or 1.02)
-        if str(r.get("direction", "")).lower().startswith("h"):
-            hw = 0.5 * (max(len(c) for c in cols) * fs * 1.05) + 0.65 * fs
-            hh = 0.5 * (len(cols) * fs * ls) + 0.55 * fs
-        else:
-            hw = 0.5 * (len(cols) * fs * ls) + 0.55 * fs
-            hh = 0.5 * (max(len(c) for c in cols) * fs * 1.04) + 0.65 * fs
-        boxes.append((cx, cy, max(16.0, hw), max(16.0, hh)))
-        valid_ris.append(i)
-    if not boxes:
-        return {}
-    b_arr = np.array(boxes, dtype=np.float32)
-    px, py = xs.astype(np.float32)[:, None], ys.astype(np.float32)[:, None]
-    norm_cheb = np.maximum(np.abs(px - b_arr[None, :, 0]) / b_arr[None, :, 2], np.abs(py - b_arr[None, :, 1]) / b_arr[None, :, 3])
-    best_k = np.argmin(norm_cheb, axis=1)
-    best_val = norm_cheb[np.arange(xs.size), best_k]
-    out: dict[int, np.ndarray] = {}
-    for k_idx, ri in enumerate(valid_ris):
-        sel = (best_k == k_idx) & (best_val <= 1.18)
-        if np.any(sel):
-            m = np.zeros_like(ink_full)
-            m[ys[sel], xs[sel]] = 1
-            out[ri] = m
-    return out
+    return _partition_impl(inp_gray, regs)
 
 
 def _find_inpainted_file(inp_dir: Path, src_p: Path) -> Path | None:
@@ -1449,38 +953,78 @@ def _find_inpainted_file(inp_dir: Path, src_p: Path) -> Path | None:
     return None
 
 
-def _apply_closed_loop_direct(chapter_dir: Path, passes: int = 2) -> dict[str, list[dict]]:
+def _apply_closed_loop_direct(
+    chapter_dir: Path,
+    passes: int = 2,
+    *,
+    pages: Sequence[int | str] | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    region_indices: Sequence[int] | None = None,
+) -> dict[str, list[dict]]:
     """Run closed-loop optical centering directly via `mtui_mcp` and shut down the temporary CLI worker cleanly in `finally:`."""
     _ensure_repo_src_on_path()
     from mtui_mcp.bubble_centering import run_closed_loop_bubble_centering
     from mtui_mcp.server import _render_single_page_via_worker
     from mtui_mcp.worker.client import get_worker_client
 
+    cb_kwargs: dict[str, Any] = {}
+    if pages is not None:
+        cb_kwargs["pages"] = list(pages)
+    if page_start is not None:
+        cb_kwargs["page_start"] = page_start
+    if page_end is not None:
+        cb_kwargs["page_end"] = page_end
+    if region_indices is not None:
+        cb_kwargs["region_indices"] = [int(i) for i in region_indices]
+
     try:
         return run_closed_loop_bubble_centering(
             chapter_dir,
             passes=passes,
             render_page_fn=_render_single_page_via_worker,
+            **cb_kwargs,
         )
     finally:
         get_worker_client().shutdown()
 
 
-def cmd_center_bubbles(chapter_dir: Path, out_json: Path | None, apply_mcp: bool = False, passes: int = 2) -> None:
+def cmd_center_bubbles(
+    chapter_dir: Path,
+    out_json: Path | None,
+    apply_mcp: bool = False,
+    passes: int = 2,
+    *,
+    pages: Sequence[int | str] | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+    region_indices: Sequence[int] | None = None,
+) -> dict[str, list[dict]]:
     """Compute (and optionally closed-loop apply + re-render) orthogonal ink-clearance centers for single & multi-lobe white speech bubbles."""
     _ensure_repo_src_on_path()
     from mtui_mcp.bubble_centering import compute_chapter_optical_centers
 
+    cb_kwargs: dict[str, Any] = {}
+    if pages is not None:
+        cb_kwargs["pages"] = list(pages)
+    if page_start is not None:
+        cb_kwargs["page_start"] = page_start
+    if page_end is not None:
+        cb_kwargs["page_end"] = page_end
+    if region_indices is not None:
+        cb_kwargs["region_indices"] = [int(i) for i in region_indices]
+
     if apply_mcp:
-        report = _apply_closed_loop_direct(chapter_dir, passes=passes)
+        report = _apply_closed_loop_direct(chapter_dir, passes=passes, **cb_kwargs)
         print(f"Applied {passes}-pass closed-loop optical centering across {len(report)} pages.")
     else:
-        report = compute_chapter_optical_centers(chapter_dir)
+        report = compute_chapter_optical_centers(chapter_dir, **cb_kwargs)
 
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"Saved optical centers for {len(report)} pages -> {out_json}")
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -2126,17 +1670,51 @@ def cmd_verify_crops(
     return manifest
 
 
-def cmd_qa_audit(chapter_dir: Path, out_json: Path, *, force_yuzumarker: bool = False, glossary_file: Path | None = None) -> dict:
+def cmd_qa_audit(
+    chapter_dir: Path,
+    out_json: Path,
+    *,
+    force_yuzumarker: bool = False,
+    glossary_file: Path | None = None,
+    pages: Sequence[int | str] | None = None,
+    page_start: int | None = None,
+    page_end: int | None = None,
+) -> dict:
     """Run the full `run_qa_audit` headlessly and persist the report JSON (summary printed to stdout)."""
     _ensure_repo_src_on_path()
     from mtui_mcp.qa_auditor import run_qa_audit
+    from mtui_mcp.worker.client import get_worker_client
 
-    report = run_qa_audit(chapter_dir, force_yuzumarker=force_yuzumarker, glossary_file=glossary_file)
+    qa_kwargs: dict[str, Any] = {
+        "force_yuzumarker": force_yuzumarker,
+        "glossary_file": glossary_file,
+    }
+    if pages is not None:
+        qa_kwargs["pages"] = list(pages)
+    if page_start is not None:
+        qa_kwargs["page_start"] = page_start
+    if page_end is not None:
+        qa_kwargs["page_end"] = page_end
+
+    try:
+        report = run_qa_audit(chapter_dir, **qa_kwargs)
+    finally:
+        get_worker_client().shutdown()
+
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     summary = {k: v for k, v in report.items() if k != "pages"}
     summary["saved_json_path"] = str(out_json)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if force_yuzumarker and not bool((report.get("yuzumarker_scan") or {}).get("succeeded", False)):
+        ym_info = report.get("yuzumarker_scan") or {}
+        err_detail = ym_info.get("error") or (
+            "YuzuMarker models unavailable under MTUI_ROOT"
+            if not ym_info.get("models_available", True)
+            else "YuzuMarker scan did not succeed"
+        )
+        print(f"ERROR: --force-yuzumarker failed: {err_detail}", file=sys.stderr)
+        sys.exit(2)
     return report
 
 
@@ -2286,6 +1864,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_cb.add_argument("--out-json", type=Path, default=None)
     p_cb.add_argument("--apply-mcp", action="store_true", help="Run 2-pass closed-loop update + Qt6 re-render via mtui-mcp")
     p_cb.add_argument("--passes", type=int, default=2)
+    p_cb.add_argument("--page-start", type=int, default=None, help="Optional 1-based inclusive start page index")
+    p_cb.add_argument("--page-end", type=int, default=None, help="Optional 1-based inclusive end page index")
+    p_cb.add_argument("--pages", type=str, default="", help="Optional comma-separated 1-based page numbers or stems/filenames")
+    p_cb.add_argument("--region-indices", type=str, default="", help="Optional comma-separated 0-based region indices to center")
 
     p_vc = sub.add_parser(
         "verify-crops",
@@ -2308,6 +1890,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_qa.add_argument("--out-json", type=Path, required=True)
     p_qa.add_argument("--force-yuzumarker", action="store_true")
     p_qa.add_argument("--glossary", type=Path, default=None)
+    p_qa.add_argument("--page-start", type=int, default=None, help="Optional 1-based inclusive start page index")
+    p_qa.add_argument("--page-end", type=int, default=None, help="Optional 1-based inclusive end page index")
+    p_qa.add_argument("--pages", type=str, default="", help="Optional comma-separated 1-based page numbers or stems/filenames")
 
     p_qd = sub.add_parser(
         "qa-diff",
@@ -2326,6 +1911,28 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--out-dir", type=Path, required=True)
     p_cmp.add_argument("--prefix", type=str, default="cmp_", help="Filename prefix (bump version e.g. cmp_v2_ to bust UI image cache)")
     return parser
+
+
+def _parse_csv_pages_arg(raw_pages: str | None) -> list[int | str] | None:
+    if not raw_pages:
+        return None
+    out: list[int | str] = []
+    for tok in raw_pages.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        if t.isdigit() and not (len(t) > 1 and t.startswith("0")):
+            out.append(int(t))
+        else:
+            out.append(t)
+    return out or None
+
+
+def _parse_csv_region_indices_arg(raw_indices: str | None) -> list[int] | None:
+    if not raw_indices:
+        return None
+    out = [int(tok.strip()) for tok in raw_indices.split(",") if tok.strip()]
+    return out or None
 
 
 def main() -> None:
@@ -2364,7 +1971,16 @@ def main() -> None:
     elif args.cmd == "script-audit":
         cmd_script_audit(args.chapter_dir, args.out_dir, glossary_file=args.glossary)
     elif args.cmd == "center-bubbles":
-        cmd_center_bubbles(args.chapter_dir, args.out_json, apply_mcp=args.apply_mcp, passes=args.passes)
+        cmd_center_bubbles(
+            args.chapter_dir,
+            args.out_json,
+            apply_mcp=args.apply_mcp,
+            passes=args.passes,
+            pages=_parse_csv_pages_arg(args.pages),
+            page_start=args.page_start,
+            page_end=args.page_end,
+            region_indices=_parse_csv_region_indices_arg(args.region_indices),
+        )
     elif args.cmd == "verify-crops":
         page_list = [tok.strip() for tok in args.pages.split(",") if tok.strip()] if args.pages else None
         cmd_verify_crops(
@@ -2376,7 +1992,15 @@ def main() -> None:
             cards_per_sheet=args.cards_per_sheet,
         )
     elif args.cmd == "qa-audit":
-        cmd_qa_audit(args.chapter_dir, args.out_json, force_yuzumarker=bool(args.force_yuzumarker), glossary_file=args.glossary)
+        cmd_qa_audit(
+            args.chapter_dir,
+            args.out_json,
+            force_yuzumarker=bool(args.force_yuzumarker),
+            glossary_file=args.glossary,
+            pages=_parse_csv_pages_arg(args.pages),
+            page_start=args.page_start,
+            page_end=args.page_end,
+        )
     elif args.cmd == "qa-diff":
         page_list = [tok.strip() for tok in args.pages.split(",") if tok.strip()] if args.pages else None
         cmd_qa_diff(

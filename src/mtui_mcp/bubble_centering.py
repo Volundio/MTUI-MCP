@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -368,14 +369,30 @@ def compute_orthogonal_equal_margin_center(
     return round(cur_cx + dx, 1), round(cur_cy + dy, 1)
 
 
-def _estimate_empty_lobe_center(raw_lobe_mask: np.ndarray, reg: dict[str, Any]) -> tuple[float, float] | None:
+def _estimate_empty_lobe_center(
+    raw_lobe_mask: np.ndarray,
+    reg: dict[str, Any],
+    hard_safe_mask: Optional[np.ndarray] = None,
+) -> tuple[float, float] | None:
     """Pre-render fallback when rendered result ink is unavailable: uses synthetic text block dimensions."""
     body_mask = strip_pointer_tails(raw_lobe_mask)
     ys_all, xs_all = np.nonzero(body_mask > 0)
     if xs_all.size < 150:
         return None
     h, w = body_mask.shape
-    cx, cy = float(np.median(xs_all)), float(np.median(ys_all))
+    hs_clean = (
+        fill_small_interior_holes(hard_safe_mask, max_hole_area=120)
+        if hard_safe_mask is not None and hard_safe_mask.shape == body_mask.shape
+        else None
+    )
+    if hs_clean is not None:
+        ys_s, xs_s = np.nonzero((body_mask > 0) & (hs_clean > 0))
+        if xs_s.size >= 40:
+            cx, cy = float(np.median(xs_s)), float(np.median(ys_s))
+        else:
+            cx, cy = float(np.median(xs_all)), float(np.median(ys_all))
+    else:
+        cx, cy = float(np.median(xs_all)), float(np.median(ys_all))
 
     tr = str(reg.get("translation", "")).replace("[BR]", "\n")
     cols = [c for c in tr.split("\n") if c.strip()] or ["汉"]
@@ -397,6 +414,17 @@ def _estimate_empty_lobe_center(raw_lobe_mask: np.ndarray, reg: dict[str, Any]) 
             eb = 0.65 * float(np.percentile(pts_b, 15)) + 0.35 * float(np.median(pts_b))
             cy += 0.5 * (eb - et)
 
+        if hs_clean is not None:
+            ref_y = max(0, min(h - 1, int(round(cy))))
+            h_pt, h_pb = [], []
+            for x in range(x1, x2 + 1):
+                sp = _run_span_1d(hs_clean[:, x], ref_y)
+                if sp is not None:
+                    h_pt.append(float((cy - 0.5 * est_h) - sp[0]))
+                    h_pb.append(float(sp[1] - (cy + 0.5 * est_h)))
+            if h_pt and h_pb:
+                cy += _safe_clamp(0.0, float(np.percentile(h_pt, 2)), float(np.percentile(h_pb, 2)), 16.0)
+
         y1 = max(0, int(round(cy - 0.5 * est_h)))
         y2 = min(h - 1, int(round(cy + 0.5 * est_h)))
         pls, prs = [], []
@@ -409,6 +437,17 @@ def _estimate_empty_lobe_center(raw_lobe_mask: np.ndarray, reg: dict[str, Any]) 
             el = 0.70 * float(np.percentile(pls, 12)) + 0.30 * float(np.median(pls))
             er = 0.70 * float(np.percentile(prs, 12)) + 0.30 * float(np.median(prs))
             cx += 0.5 * (er - el)
+
+        if hs_clean is not None:
+            ref_x = max(0, min(w - 1, int(round(cx))))
+            h_pl, h_pr = [], []
+            for y in range(y1, y2 + 1):
+                sp = _run_span_1d(hs_clean[y, :], ref_x)
+                if sp is not None:
+                    h_pl.append(float((cx - 0.5 * est_w) - sp[0]))
+                    h_pr.append(float(sp[1] - (cx + 0.5 * est_w)))
+            if h_pl and h_pr:
+                cx += _safe_clamp(0.0, float(np.percentile(h_pl, 2)), float(np.percentile(h_pr, 2)), 14.0)
 
     return round(cx, 1), round(cy, 1)
 
@@ -545,11 +584,129 @@ def _extract_page_exclusive_inks(
     return excl_inks
 
 
-def compute_chapter_optical_centers(target_path: str | Path) -> dict[str, list[dict[str, Any]]]:
+def _build_synthetic_region_footprint(shape_hw: tuple[int, int], reg: dict[str, Any]) -> Optional[np.ndarray]:
+    """Build a `{0, 1}` fallback layout-box mask around `reg['center']` when rendered dark ink is absent."""
+    if not isinstance(reg, dict) or not reg.get("center"):
+        return None
+    tr = str(reg.get("translation", "")).replace("[BR]", "\n")
+    cols = [c for c in tr.split("\n") if c.strip()]
+    if not cols and not str(reg.get("text", "")).strip():
+        return None
+    if not cols:
+        cols = ["汉"]
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    cx, cy = float(reg["center"][0]), float(reg["center"][1])
+    fs = float(reg.get("font_size") or 26)
+    ls = float(reg.get("line_spacing") or 1.02)
+    if str(reg.get("direction", "")).lower().startswith("h"):
+        est_w = max(fs, max(len(c) for c in cols) * fs * 1.0)
+        est_h = max(fs, len(cols) * fs * ls)
+    else:
+        est_w = max(fs, len(cols) * fs * ls)
+        est_h = max(fs * 1.2, max(len(c) for c in cols) * fs * 1.0)
+    x0 = max(0, int(round(cx - 0.5 * est_w)))
+    x1 = min(w, int(round(cx + 0.5 * est_w)) + 1)
+    y0 = max(0, int(round(cy - 0.5 * est_h)))
+    y1 = min(h, int(round(cy + 0.5 * est_h)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    m = np.zeros((h, w), dtype=np.uint8)
+    m[y0:y1, x0:x1] = 1
+    return m
+
+
+def _shift_binary_mask(mask: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    """Translate a `{0, 1}` mask by `(dx, dy)` pixels in-memory so same-pass siblings respect updated positions."""
+    if dx == 0 and dy == 0:
+        return mask
+    h, w = mask.shape
+    if abs(dx) >= w or abs(dy) >= h:
+        return np.zeros_like(mask)
+    out = np.zeros_like(mask)
+    sx0 = max(0, -dx)
+    sx1 = min(w, w - dx)
+    dx0 = max(0, dx)
+    dx1 = dx0 + (sx1 - sx0)
+    sy0 = max(0, -dy)
+    sy1 = min(h, h - dy)
+    dy0 = max(0, dy)
+    dy1 = dy0 + (sy1 - sy0)
+    if sx1 > sx0 and sy1 > sy0:
+        out[dy0:dy1, dx0:dx1] = mask[sy0:sy1, sx0:sx1]
+    return out
+
+
+def _seed_effective_page_inks(
+    inp_g: np.ndarray,
+    res_g: Optional[np.ndarray],
+    regs: list[dict[str, Any]],
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Return `(rendered_inks, effective_inks)` where `effective_inks` seeds fallback layout footprints for ink-less regions."""
+    rendered_inks = _extract_page_exclusive_inks(inp_g, res_g, regs)
+    effective_inks = {ri: m.copy() for ri, m in rendered_inks.items()}
+    for ri, r in enumerate(regs):
+        if ri not in effective_inks and isinstance(r, dict):
+            fp = _build_synthetic_region_footprint(inp_g.shape, r)
+            if fp is not None:
+                effective_inks[ri] = fp
+    return rendered_inks, effective_inks
+
+
+def _select_centering_pages(
+    target_path: str | Path,
+    *,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+) -> list[PagePaths]:
+    """Filter chapter/target pages by 1-based `pages` / `page_start` / `page_end` before checking JSON + inpaint readiness."""
+    all_pages = list_manga_pages_in_path(target_path)
+    page_filter_nums: set[int] = set()
+    page_filter_names: set[str] = set()
+    has_explicit_pages = pages is not None
+    if pages is not None:
+        for tok in pages:
+            if isinstance(tok, int) and not isinstance(tok, bool):
+                page_filter_nums.add(int(tok))
+                continue
+            t = str(tok).strip()
+            if not t:
+                continue
+            if t.isdigit():
+                page_filter_nums.add(int(t))
+            page_filter_names.add(t.lower())
+            page_filter_names.add(Path(t).stem.lower())
+
+    selected: list[PagePaths] = []
+    for p_no, p in enumerate(all_pages, 1):
+        if page_start is not None and p_no < int(page_start):
+            continue
+        if page_end is not None and p_no > int(page_end):
+            continue
+        if has_explicit_pages and (
+            p_no not in page_filter_nums
+            and p.source_path.name.lower() not in page_filter_names
+            and p.source_path.stem.lower() not in page_filter_names
+        ):
+            continue
+        if p.json_exists and p.inpainted_exists:
+            selected.append(p)
+    return selected
+
+
+def compute_chapter_optical_centers(
+    target_path: str | Path,
+    *,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+    region_indices: Optional[Sequence[int]] = None,
+) -> dict[str, list[dict[str, Any]]]:
     """Compute optical centers without mutating JSON or re-rendering."""
-    pages = [p for p in list_manga_pages_in_path(target_path) if p.json_exists and p.inpainted_exists]
+    sel_pages = _select_centering_pages(target_path, pages=pages, page_start=page_start, page_end=page_end)
+    allowed_ris = {int(i) for i in region_indices} if region_indices is not None else None
     report: dict[str, list[dict[str, Any]]] = {}
-    for p in pages:
+    for p in sel_pages:
         with Image.open(p.inpainted_path) as im:
             inp_g = np.array(im.convert("L"))
         res_g: Optional[np.ndarray] = None
@@ -558,23 +715,32 @@ def compute_chapter_optical_centers(target_path: str | Path) -> dict[str, list[d
                 res_g = np.array(rim.convert("L"))
         _, img_data = load_page_json(p)
         regs = img_data.get("regions") or []
-        excl_inks = _extract_page_exclusive_inks(inp_g, res_g, regs)
+        rendered_inks, effective_inks = _seed_effective_page_inks(inp_g, res_g, regs)
         lobes = partition_page_white_bubbles(inp_g, regs)
         page_items: list[dict[str, Any]] = []
         for ri, (lobe_m, real_m) in sorted(lobes.items()):
+            if allowed_ris is not None and ri not in allowed_ris:
+                continue
             r = regs[ri]
             cx, cy = float(r["center"][0]), float(r["center"][1])
             tr = str(r.get("translation", ""))
             fs = float(r.get("font_size") or 26)
             light_tail = tr.endswith(("︙", "。", "，", "…", "︒", "︐"))
+            hard_safe = build_region_hard_safe_mask(real_m, effective_inks, ri, gap_px=15)
             res_pt = None
-            if ri in excl_inks:
-                hard_safe = build_region_hard_safe_mask(real_m, excl_inks, ri, gap_px=15)
-                res_pt = compute_orthogonal_equal_margin_center(lobe_m, real_m, hard_safe, excl_inks[ri], cx, cy, fs, light_tail)
+            if ri in rendered_inks:
+                res_pt = compute_orthogonal_equal_margin_center(lobe_m, real_m, hard_safe, rendered_inks[ri], cx, cy, fs, light_tail)
             if res_pt is None:
-                res_pt = _estimate_empty_lobe_center(lobe_m, r)
+                res_pt = _estimate_empty_lobe_center(lobe_m, r, hard_safe_mask=hard_safe)
             if res_pt is not None:
-                page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": list(res_pt)})
+                nx, ny = res_pt
+                if ri in effective_inks:
+                    effective_inks[ri] = _shift_binary_mask(
+                        effective_inks[ri],
+                        int(round(nx - cx)),
+                        int(round(ny - cy)),
+                    )
+                page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
         if page_items:
             report[p.source_path.name] = page_items
     return report
@@ -585,13 +751,18 @@ def run_closed_loop_bubble_centering(
     *,
     passes: int = 2,
     render_page_fn: Optional[Callable[[PagePaths], Any]] = None,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+    region_indices: Optional[Sequence[int]] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Run closed-loop optical centering + re-rendering directly in-process (zero extra MCP server subprocess)."""
-    pages = [p for p in list_manga_pages_in_path(target_path) if p.json_exists and p.inpainted_exists]
+    sel_pages = _select_centering_pages(target_path, pages=pages, page_start=page_start, page_end=page_end)
+    allowed_ris = {int(i) for i in region_indices} if region_indices is not None else None
     frozen_lobes: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
     inp_cache: dict[str, np.ndarray] = {}
 
-    for p in pages:
+    for p in sel_pages:
         _, img_data = load_page_json(p)
         regs = img_data.get("regions") or []
         if not regs:
@@ -600,12 +771,14 @@ def run_closed_loop_bubble_centering(
             inp_g = np.array(im.convert("L"))
         inp_cache[p.source_path.name] = inp_g
         lobes = partition_page_white_bubbles(inp_g, regs)
+        if allowed_ris is not None:
+            lobes = {ri: pair for ri, pair in lobes.items() if ri in allowed_ris}
         if lobes:
             frozen_lobes[p.source_path.name] = lobes
 
     report: dict[str, list[dict[str, Any]]] = {}
     for _ in range(max(1, int(passes))):
-        for p in pages:
+        for p in sel_pages:
             lobes = frozen_lobes.get(p.source_path.name)
             if not lobes:
                 continue
@@ -618,7 +791,7 @@ def run_closed_loop_bubble_centering(
 
             _, img_data = load_page_json(p_fresh)
             regs = img_data.get("regions") or []
-            excl_inks = _extract_page_exclusive_inks(inp_g, res_g, regs)
+            rendered_inks, effective_inks = _seed_effective_page_inks(inp_g, res_g, regs)
             upds: list[dict[str, Any]] = []
             page_items: list[dict[str, Any]] = []
             for ri, (lobe_m, real_m) in sorted(lobes.items()):
@@ -631,14 +804,20 @@ def run_closed_loop_bubble_centering(
                 tr = str(r.get("translation", ""))
                 fs = float(r.get("font_size") or 26)
                 light_tail = tr.endswith(("︙", "。", "，", "…", "︒", "︐"))
+                hard_safe = build_region_hard_safe_mask(real_m, effective_inks, ri, gap_px=15)
                 res_pt = None
-                if ri in excl_inks:
-                    hard_safe = build_region_hard_safe_mask(real_m, excl_inks, ri, gap_px=15)
-                    res_pt = compute_orthogonal_equal_margin_center(lobe_m, real_m, hard_safe, excl_inks[ri], cx, cy, fs, light_tail)
+                if ri in rendered_inks:
+                    res_pt = compute_orthogonal_equal_margin_center(lobe_m, real_m, hard_safe, rendered_inks[ri], cx, cy, fs, light_tail)
                 if res_pt is None:
-                    res_pt = _estimate_empty_lobe_center(lobe_m, r)
+                    res_pt = _estimate_empty_lobe_center(lobe_m, r, hard_safe_mask=hard_safe)
                 if res_pt is not None:
                     nx, ny = res_pt
+                    if ri in effective_inks:
+                        effective_inks[ri] = _shift_binary_mask(
+                            effective_inks[ri],
+                            int(round(nx - cx)),
+                            int(round(ny - cy)),
+                        )
                     page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
                     if abs(nx - cx) >= 0.9 or abs(ny - cy) >= 0.9:
                         target_key = {"region_uid": str(r["region_uid"])} if r.get("region_uid") else {"region_index": ri}
@@ -650,3 +829,24 @@ def run_closed_loop_bubble_centering(
                 if render_page_fn is not None:
                     render_page_fn(resolve_page_paths(p.source_path))
     return report
+
+
+def center_bubbles_on_page(
+    page_path: str | Path,
+    *,
+    passes: int = 2,
+    render_page_fn: Optional[Callable[[PagePaths], Any]] = None,
+    region_indices: Optional[Sequence[int]] = None,
+) -> list[dict[str, Any]]:
+    """Run closed-loop optical bubble centering on a single page (optionally restricted to `region_indices`)."""
+    p = resolve_page_paths(page_path)
+    rep = run_closed_loop_bubble_centering(
+        p.source_path,
+        passes=passes,
+        render_page_fn=render_page_fn,
+        region_indices=region_indices,
+    )
+    return rep.get(p.source_path.name, [])
+
+
+center_bubbles_in_target = run_closed_loop_bubble_centering

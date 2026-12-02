@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 
 try:
     from mcp.server.mcpserver import Image, MCPServer
@@ -89,6 +89,51 @@ mcp = MCPServer(
 
 def _json_text(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _filter_pages_subset(
+    all_pages: list[PagePaths],
+    *,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+) -> list[PagePaths]:
+    """Filter natural-sorted chapter `all_pages` by 1-based `page_start`/`page_end` and/or `pages` (1-based ints or stems/names)."""
+    if pages is None and page_start is None and page_end is None:
+        return all_pages
+    filter_nums: set[int] = set()
+    filter_names: set[str] = set()
+    if pages is not None:
+        for tok in pages:
+            if isinstance(tok, bool):
+                continue
+            if isinstance(tok, int):
+                filter_nums.add(tok)
+            else:
+                s = str(tok).strip()
+                if not s:
+                    continue
+                if s.isdigit():
+                    filter_nums.add(int(s))
+                else:
+                    sl = s.lower()
+                    filter_names.add(sl)
+                    filter_names.add(Path(s).stem.lower())
+    out: list[PagePaths] = []
+    for p_no, p in enumerate(all_pages, 1):
+        if page_start is not None and p_no < int(page_start):
+            continue
+        if page_end is not None and p_no > int(page_end):
+            continue
+        if pages is not None:
+            if (
+                p_no not in filter_nums
+                and p.source_path.name.lower() not in filter_names
+                and p.source_path.stem.lower() not in filter_names
+            ):
+                continue
+        out.append(p)
+    return out
 
 
 def _render_single_page_via_worker(
@@ -324,8 +369,11 @@ def mtui_qa_audit(
     save_json_path: Optional[str] = None,
     diff_against_json: Optional[str] = None,
     summary_only: bool = False,
+    pages: Optional[list[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
 ) -> str:
-    """Run automated QA diagnostics across a manga page or entire chapter folder.
+    """Run automated QA diagnostics across a manga page, subset of pages, or entire chapter folder.
 
     Detection groups (see `issues_by_category` in the result):
     - Text/OCR: `empty_translation`, `untranslated_kana`, `low_ocr_confidence`, `suspect_ocr_corruption_mistranslation`,
@@ -350,7 +398,16 @@ def mtui_qa_audit(
       (`newly_introduced_error_count`, `passed`, ...) — the zero-regression lock after Gate B edits.
     - `summary_only`: return only counts + saved path + diff (keeps large chapter reports out of the context window;
       combine with `save_json_path`).
+    - `pages` / `page_start` / `page_end`: optional 1-based page subset filter (page numbers or page filenames/stems).
     """
+    subset_kwargs: dict[str, Any] = {}
+    if pages is not None:
+        subset_kwargs["pages"] = pages
+    if page_start is not None:
+        subset_kwargs["page_start"] = page_start
+    if page_end is not None:
+        subset_kwargs["page_end"] = page_end
+
     report = run_qa_audit(
         target_path,
         check_inpaint_cv=check_inpaint_cv,
@@ -358,6 +415,7 @@ def mtui_qa_audit(
         only_pages_with_issues=only_pages_with_issues,
         force_yuzumarker=force_yuzumarker,
         glossary_file=glossary_file,
+        **subset_kwargs,
     )
     result: dict[str, Any] = dict(report)
     if save_json_path:
@@ -371,7 +429,18 @@ def mtui_qa_audit(
         before_path = Path(diff_against_json)
         if before_path.is_file():
             before_rep = json.loads(before_path.read_text(encoding="utf-8"))
-            result["regression_diff"] = diff_qa_audits(before_rep, report)
+            if subset_kwargs:
+                subset_names = {p["page_name"] for p in (report.get("pages") or []) if p.get("page_name")}
+                disk_subset = _filter_pages_subset(
+                    list_manga_pages_in_path(target_path),
+                    pages=pages,
+                    page_start=page_start,
+                    page_end=page_end,
+                )
+                subset_names.update(p.source_path.name for p in disk_subset)
+                result["regression_diff"] = diff_qa_audits(before_rep, report, pages=subset_names)
+            else:
+                result["regression_diff"] = diff_qa_audits(before_rep, report)
         else:
             result["regression_diff"] = {"error": f"baseline not found: {before_path}"}
     if summary_only:
@@ -988,24 +1057,34 @@ def mtui_render_pages(
     inpainter: Optional[str] = None,
     center_bubbles: bool = False,
     center_passes: int = 2,
+    pages: Optional[list[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
 ) -> str:
-    """Render one page or all pages in a folder using `manga-translator-ui`'s native Qt6 offscreen `ExportService` engine.
+    """Render one page, a subset of pages (`pages`/`page_start`/`page_end`), or all pages in a folder using `manga-translator-ui`'s native Qt6 offscreen `ExportService` engine.
 
     Set `center_bubbles=True` to also run 2-pass closed-loop optical bubble centering inside the same warm worker
     (zero extra subprocesses or duplicate GPU memory!).
     Set `proof_only=True` to render non-destructive proof image(s) into `manga_translator_work/proofread/` before overwriting final output.
     Set `export_psd=True` to also generate layered editable Photoshop `.psd` files alongside the rendered images (`psd_script_only=True` emits only the JSX script)!
     """
-    pages = [p for p in list_manga_pages_in_path(target_path) if p.json_exists]
-    if not pages:
+    all_pages = list_manga_pages_in_path(target_path)
+    if not all_pages:
         single = resolve_page_paths(target_path, explicit_output_dir=output_dir)
         if single.json_exists:
-            pages = [single]
-    if not pages:
+            all_pages = [single]
+    filtered_pages = _filter_pages_subset(
+        all_pages,
+        pages=pages,
+        page_start=page_start,
+        page_end=page_end,
+    )
+    pages_to_render = [p for p in filtered_pages if p.json_exists]
+    if not pages_to_render:
         raise FileNotFoundError(f"No pages with *_translations.json found at {target_path}")
 
     results: list[dict[str, Any]] = []
-    for p in pages:
+    for p in pages_to_render:
         res = _render_single_page_via_worker(
             p,
             output_dir=output_dir,
@@ -1019,6 +1098,13 @@ def mtui_render_pages(
 
     payload: dict[str, Any] = {"rendered_count": len(results), "results": results}
     if center_bubbles and not proof_only:
+        center_subset_kwargs: dict[str, Any] = {}
+        if pages is not None:
+            center_subset_kwargs["pages"] = pages
+        if page_start is not None:
+            center_subset_kwargs["page_start"] = page_start
+        if page_end is not None:
+            center_subset_kwargs["page_end"] = page_end
         centered = run_closed_loop_bubble_centering(
             target_path,
             passes=center_passes,
@@ -1031,6 +1117,7 @@ def mtui_render_pages(
                 psd_script_only=psd_script_only,
                 inpainter=inpainter,
             ),
+            **center_subset_kwargs,
         )
         payload["centered_page_count"] = len(centered)
         payload["centered_pages"] = centered
@@ -1042,16 +1129,31 @@ def mtui_center_bubbles(
     target_path: str,
     passes: int = 2,
     save_json_path: Optional[str] = None,
+    pages: Optional[list[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+    region_indices: Optional[list[int]] = None,
 ) -> str:
-    """Run closed-loop optical speech-bubble centering + Qt6 re-rendering on a page or chapter inside the shared warm worker.
+    """Run closed-loop optical speech-bubble centering + Qt6 re-rendering on a page, page subset (`pages`/`page_start`/`page_end`), or chapter inside the shared warm worker.
 
+    Optionally pass `region_indices` (0-based) to re-center only specific modified regions without touching sibling bubbles on the page.
     Uses Cusp-Bisector Multi-Lobe Split + Gestalt Ellipse Completion + Orthogonal Ink Equal-Clearance without spawning
     a second MCP server or GPU process.
     """
+    extra_kwargs: dict[str, Any] = {}
+    if pages is not None:
+        extra_kwargs["pages"] = pages
+    if page_start is not None:
+        extra_kwargs["page_start"] = page_start
+    if page_end is not None:
+        extra_kwargs["page_end"] = page_end
+    if region_indices is not None:
+        extra_kwargs["region_indices"] = region_indices
     report = run_closed_loop_bubble_centering(
         target_path,
         passes=passes,
         render_page_fn=_render_single_page_via_worker,
+        **extra_kwargs,
     )
     out: dict[str, Any] = {"centered_page_count": len(report), "passes": passes, "pages": report}
     if save_json_path:

@@ -100,7 +100,8 @@ modified_pages: [3, 7, 13, 21]
 - Gate B 阶段若发现某单页需要修改，**先对该单页执行一次按需存档** `mtui_snapshots(target_path="<PAGE>", action="create", label="pre_gate_b")` 再动刀（严禁对没改动的页批量建快照浪费磁盘）。
 - 发现问题就自己判断最优方案并直接修复、验证，按 unattended_batch_ops.md 第 2 节处理；不要停下来提问，也不要只记录不处理。
 - 需要修改术语表时不要直接改，写进回报里交给主控。
-- 编辑时可先 re_render=False，最后对自己负责的页调用一次 mtui_render_pages。不要运行全局 center-bubbles。
+- **按页批量编辑与局部自检**：同一页多次调用 `mtui_update_regions` / `mtui_edit_mask_and_inpaint` / `mtui_delete_regions` / `mtui_merge_regions` 时，中间步骤一律传 `re_render=False`，整页（或 `<A>~<B>` 页段）改完后再调 1 次 `mtui_render_pages`（支持单页或 `page_start=<A>, page_end=<B>`）和 1 次单页/子集 `mtui_qa_audit(target_path="<CHAPTER>", page_start=<A>, page_end=<B>)`。**严禁在分片内跑全章 `mtui_qa_audit("<CHAPTER>")` 或全局 `center-bubbles`。**
+- **PowerShell 命令行防转义陷阱**：在 `pwsh` 中**禁止**手写多行或含嵌套引号/`$`/`\n`/`[BR]` 的 `python -c "..."` 单行命令；查改数据优先用 MCP 工具与 `aac` 子命令（`--page-start <A> --page-end <B>` / `--pages`），确需自定义脚本时先写入 `scratch/*.py` 文件再用 `.venv\Scripts\python.exe` 运行。
 回报内容（JSON）：{"pages":[A,B], "modified_pages":[...], "sheets_reviewed":n, "sheets_total":n,
 "auto_fixed":[...], "decisions":[...], "glossary_proposals":[...], "unresolved":[...]}
 ```

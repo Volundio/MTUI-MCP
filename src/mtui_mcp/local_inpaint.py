@@ -173,6 +173,7 @@ def extract_tight_halo_glyph_mask(
     in_x2, in_y2 = x2 - px1, y2 - py1
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
+    candidates: list[tuple[np.ndarray, np.ndarray]] = []
     for core_bin, halo_bin, grow_halo_cond in (
         ((gray <= 85).astype(np.uint8), (gray >= 232).astype(np.uint8), gray >= 215),
         ((gray >= 238).astype(np.uint8), (gray <= 65).astype(np.uint8), gray <= 85),
@@ -209,24 +210,47 @@ def extract_tight_halo_glyph_mask(
                         if sc_w >= cw0 * 2.2 and np.any(sc_outer_eyelid) and float(np.mean(core_bin[ey0:ey1_s, ex0:ex1_s][sc_outer_eyelid] > 0)) >= 0.50:
                             continue
                 valid_core[comp] = 1
+        candidates.append((valid_core, grow_halo_cond))
 
-        if np.any(valid_core):
-            near_core = cv2.dilate(valid_core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))) > 0
-            halo_attached = near_core & grow_halo_cond
-            core_dil1 = cv2.dilate(valid_core, np.ones((3, 3), np.uint8)) > 0
-            _, h_lbl = cv2.connectedComponents(halo_attached.astype(np.uint8), connectivity=8)
-            touched_h = np.unique(h_lbl[core_dil1 & (h_lbl > 0)])
-            glyph_and_halo = (valid_core > 0) | np.isin(h_lbl, touched_h)
-            out_sub = glyph_and_halo.astype(np.uint8) * 255
-            if halo_dilate_px > 0:
-                kd = int(halo_dilate_px) * 2 + 1
-                out_sub = cv2.dilate(out_sub, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kd, kd)))
-            rx1_f = max(0, x1 - halo_dilate_px)
-            ry1_f = max(0, y1 - halo_dilate_px)
-            rx2_f = min(w, x2 + halo_dilate_px)
-            ry2_f = min(h, y2 + halo_dilate_px)
-            full_mask[ry1_f:ry2_f, rx1_f:rx2_f] = out_sub[ry1_f - py1 : ry2_f - py1, rx1_f - px1 : rx2_f - px1]
-            return full_mask
+    dark_vc, dark_grow = candidates[0]
+    white_vc, white_grow = candidates[1]
+    dark_px = int(dark_vc.sum())
+    white_px = int(white_vc.sum())
+
+    chosen: Optional[tuple[np.ndarray, np.ndarray]] = None
+    if dark_px > 0 and white_px == 0:
+        chosen = (dark_vc, dark_grow)
+    elif white_px > 0 and dark_px == 0:
+        chosen = (white_vc, white_grow)
+    elif dark_px > 0 and white_px > 0:
+        white_dil = cv2.dilate(white_vc, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+        n_d, d_lbl, d_stats, _ = cv2.connectedComponentsWithStats(dark_vc, connectivity=8)
+        standalone_dark_px = 0
+        for did in range(1, n_d):
+            if not np.any((d_lbl == did) & white_dil):
+                standalone_dark_px += int(d_stats[did, cv2.CC_STAT_AREA])
+        if standalone_dark_px < 40 and dark_px < 0.32 * white_px:
+            chosen = (white_vc, white_grow)
+        else:
+            chosen = (dark_vc, dark_grow)
+
+    if chosen is not None:
+        valid_core, grow_halo_cond = chosen
+        near_core = cv2.dilate(valid_core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (23, 23))) > 0
+        halo_attached = near_core & grow_halo_cond
+        core_dil1 = cv2.dilate(valid_core, np.ones((3, 3), np.uint8)) > 0
+        _, h_lbl = cv2.connectedComponents(halo_attached.astype(np.uint8), connectivity=8)
+        touched_h = np.unique(h_lbl[core_dil1 & (h_lbl > 0)])
+        glyph_and_halo = (valid_core > 0) | np.isin(h_lbl, touched_h)
+        out_sub = glyph_and_halo.astype(np.uint8) * 255
+        if halo_dilate_px > 0:
+            kd = int(halo_dilate_px) * 2 + 1
+            out_sub = cv2.dilate(out_sub, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kd, kd)))
+        rx1_f = max(0, x1 - halo_dilate_px)
+        ry1_f = max(0, y1 - halo_dilate_px)
+        rx2_f = min(w, x2 + halo_dilate_px)
+        ry2_f = min(h, y2 + halo_dilate_px)
+        full_mask[ry1_f:ry2_f, rx1_f:rx2_f] = out_sub[ry1_f - py1 : ry2_f - py1, rx1_f - px1 : rx2_f - px1]
 
     return full_mask
 

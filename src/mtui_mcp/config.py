@@ -60,42 +60,69 @@ def _is_valid_mtui_root(path: Path) -> bool:
         return False
 
 
+def _score_heuristic_mtui_root(root: Path, candidate_index: int) -> tuple[bool, bool, bool, int]:
+    """Rank automatic fallback `manga-translator-ui` roots by runtime readiness (tie-breaking by original order)."""
+    if sys.platform == "win32":
+        py_rels = (
+            ".venv/Scripts/python.exe",
+            "env/python.exe",
+            "env/Scripts/python.exe",
+            "python/python.exe",
+            "runtime/python.exe",
+        )
+    else:
+        py_rels = (".venv/bin/python", "env/bin/python")
+
+    has_venv_python = False
+    for rel in py_rels:
+        try:
+            if (root / rel).is_file():
+                has_venv_python = True
+                break
+        except OSError:
+            continue
+
+    has_yuzumarker_models = False
+    try:
+        mdir = root / "models" / "yuzumarker"
+        if (mdir / "font-labels-ex.json").is_file():
+            has_yuzumarker_models = any(p.stat().st_size > 300_000_000 for p in mdir.glob("*.ckpt"))
+    except OSError:
+        has_yuzumarker_models = False
+
+    font_count = 0
+    try:
+        fdir = root / "fonts"
+        if fdir.is_dir():
+            for entry in fdir.iterdir():
+                if entry.is_file() and entry.suffix.lower() in (".ttf", ".otf", ".ttc", ".otc"):
+                    font_count += 1
+                    if font_count >= 20:
+                        break
+    except OSError:
+        font_count = 0
+
+    return (has_venv_python, has_yuzumarker_models, font_count >= 20, -candidate_index)
+
+
 def _discover_mtui_root(explicit: Optional[str] = None) -> Optional[Path]:
-    candidates: list[Path] = []
+    priority_candidates: list[Path] = []
     if explicit:
-        candidates.append(Path(explicit).expanduser())
+        priority_candidates.append(Path(explicit).expanduser())
 
     for env_key in ("MTUI_ROOT", "MANGA_TRANSLATOR_UI_ROOT", "MANGA_TRANSLATOR_ROOT"):
         env_val = os.environ.get(env_key, "").strip()
         if env_val:
-            candidates.append(Path(env_val).expanduser())
+            priority_candidates.append(Path(env_val).expanduser())
 
     dotenv_vals = _read_repo_dotenv()
     for env_key in ("MTUI_ROOT", "MANGA_TRANSLATOR_UI_ROOT", "MANGA_TRANSLATOR_ROOT"):
         dotenv_val = dotenv_vals.get(env_key, "").strip()
         if dotenv_val:
-            candidates.append(Path(dotenv_val).expanduser())
-
-    # Common relative and standard installation locations on Windows/macOS/Linux
-    cwd = Path.cwd()
-    repo_parent = Path(__file__).resolve().parents[3]
-    candidates.extend(
-        [
-            cwd,
-            cwd / "manga-translator-ui",
-            Path("D:/Github_Open/manga-translator-ui"),
-            cwd.parent / "manga-translator-ui",
-            repo_parent / "manga-translator-ui",
-            Path("D:/manga-translator-ui"),
-            Path("C:/manga-translator-ui"),
-            Path.home() / "manga-translator-ui",
-            Path.home() / "Projects" / "manga-translator-ui",
-            Path.home() / "github" / "manga-translator-ui",
-        ]
-    )
+            priority_candidates.append(Path(dotenv_val).expanduser())
 
     seen: set[str] = set()
-    for candidate in candidates:
+    for candidate in priority_candidates:
         try:
             resolved = candidate.resolve()
         except OSError:
@@ -106,7 +133,41 @@ def _discover_mtui_root(explicit: Optional[str] = None) -> Optional[Path]:
         seen.add(norm)
         if _is_valid_mtui_root(resolved):
             return resolved
-    return None
+
+    # Common relative and standard installation locations on Windows/macOS/Linux
+    cwd = Path.cwd()
+    repo_parent = Path(__file__).resolve().parents[3]
+    heuristic_candidates = [
+        cwd,
+        cwd / "manga-translator-ui",
+        Path("D:/Github_Open/manga-translator-ui"),
+        cwd.parent / "manga-translator-ui",
+        repo_parent / "manga-translator-ui",
+        Path("D:/manga-translator-ui"),
+        Path("C:/manga-translator-ui"),
+        Path.home() / "manga-translator-ui",
+        Path.home() / "Projects" / "manga-translator-ui",
+        Path.home() / "github" / "manga-translator-ui",
+    ]
+
+    valid_heuristics: list[tuple[int, Path]] = []
+    for idx, candidate in enumerate(heuristic_candidates):
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        norm = os.path.normcase(str(resolved))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if _is_valid_mtui_root(resolved):
+            valid_heuristics.append((idx, resolved))
+
+    if not valid_heuristics:
+        return None
+    if len(valid_heuristics) == 1:
+        return valid_heuristics[0][1]
+    return max(valid_heuristics, key=lambda item: _score_heuristic_mtui_root(item[1], item[0]))[1]
 
 
 def _discover_mtui_python(mtui_root: Optional[Path], explicit: Optional[str] = None) -> Optional[Path]:

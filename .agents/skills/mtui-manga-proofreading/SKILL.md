@@ -90,6 +90,7 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
 - **断句、字号、竖排符号**：按 [style_and_pitfalls.md §2](references/style_and_pitfalls.md) 执行，核心是「在符合自然气口的前提下尽量贴合气泡框体」。
 - **修图**：按 [style_and_pitfalls.md §3](references/style_and_pitfalls.md) 执行。框内残墨用避开黑框的内缩遮罩加 `solid_fill`；黑框被擦断时用 `erase_rects` 还原；框外无框字用 `tight_halo_rects` 加 `neural`。
 - **不翻译的范围**（封面、刊头、目录页、预告页、拟声词）：见 [style_and_pitfalls.md §4](references/style_and_pitfalls.md)。
+- **按页批量编辑降噪（减少重复渲染与队列排队）**：同一页需要改多个框或多次修图时，中间步骤一律传 `re_render=False`（如 `mtui_update_regions(..., re_render=False)`、`mtui_edit_mask_and_inpaint(..., re_render=False)`、`mtui_delete_regions(..., re_render=False)`、`mtui_merge_regions(..., re_render=False)`），等该页（或本分片页段）全部改完后再统一执行一次 `mtui_render_pages` 与单页/页段子集 `mtui_qa_audit`。
 
 ### Stage 4 · 中文母语通读
 整话再通读一遍，重点检查跨页术语、人物声线、相邻气泡有没有复读或抢译。
@@ -98,7 +99,6 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
 优先调用 MCP 工具（在同一个常驻 worker 内完成 2 轮光学居中与 Qt6 离屏重渲染，不启动第二个 GPU 进程）：
 - MCP（首选）：`mtui_center_bubbles(target_path="<CHAPTER>", passes=2)`（或 `mtui_render_pages(target_path="<CHAPTER>", center_bubbles=True)`）
 - CLI（兜底）：`aac center-bubbles --chapter-dir "<CHAPTER>" --apply-mcp`
-（分片编辑期间可以先 `re_render=False` 批量改，最后统一渲染并居中。）
 
 ### Stage 6 · 双闸门终审（Gate A + Gate B）
 1. **保存修改前审计基线（防磁盘膨胀：禁止整章全页建图片快照）**：调用 `mtui_qa_audit(target_path="<CHAPTER>", save_json_path="<QA>/qa_before.json", summary_only=True)` 保存轻量审计 JSON 基线。快照采用**「按需单页存档」**——只有 Gate B 发现某一页确实需要返工动刀时，才在修改该单页前执行一次 `mtui_snapshots(target_path="<PAGE>", action="create", label="pre_gate_b")`。
@@ -136,6 +136,7 @@ aac compare --raw-dir "<CHAPTER>" --before-dir "<QA>/before_result" --out-dir "<
 - **分片数按页数自动计算**：`ceil(总页数 / 12)`，每片最多 12 页（保证一个子 agent 看完自己负责的全部 sheet 时上下文装得下）。分片**只能修改自己负责的页**；需要改术语表时，交给主控统一修改。
 - **同时运行默认最多 8 个**（用户指定时以用户为准），多出的分片排队。所有分片共用一个 GPU worker，修图和渲染在里面是排队执行的，多开只能加快看图和改字。出现超时、显存不足或限流时，并发减半，稳定后再加回来。
 - **分片开工前置硬约束（防漏读手册）**：宿主只会自动加载 `SKILL.md`，不会自动注入 `references/`。每个分片子 agent **启动后的第一轮工具调用必须并行 `read_file` 读取 [style_and_pitfalls.md](references/style_and_pitfalls.md)（唯一字体映射表与排版/修图细则）和 [mistranslation_checklist.md](references/mistranslation_checklist.md)**，严禁没读字体映射表就开始改页。
+- **分片执行纪律（禁全卷审计、禁 PowerShell 多行 `python -c`）**：分片内严禁对 `<CHAPTER>` 全卷调 `mtui_qa_audit`（全卷审计只由主控做；分片自检只传单页 `<PAGE>` 或 `page_start`/`page_end`/`pages` 页段子集）。Windows PowerShell（`pwsh`）下严禁拼装多行或嵌套引号的 `python -c "..."` 命令（极易因 `$`、`\"`、`[BR]`、中日文引号转义报 `SyntaxError`）；一律用 MCP 工具、`aac` 子命令，或在 `scratch/` 下写独立 `.py` 脚本执行。
 - **分片的交付内容**：已核对的页码范围、`modified_pages`、已看过的 sheet 数量和总数（必须相等）、自动解决的问题、自主做出的判断、未解决项（附已尝试的方案）。
 - **同步点**：所有分片完成 Stage 3 后，主控执行 Stage 5（`mtui_center_bubbles`），再把 Gate B 分给各分片；所有分片完成 Gate B 后，主控再执行回归锁。分片执行期间，主控不要跑全局居中。
 - 详细的分片提示词模板见 [unattended_batch_ops.md](references/unattended_batch_ops.md)。

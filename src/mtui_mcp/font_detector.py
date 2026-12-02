@@ -418,6 +418,19 @@ def _recommend_textbook_kyokasho(
     return rec_ff, False, {"KYOKASHO_PEN", "KAISHO_BRUSH", "ROUND_GOTHIC", "ANTIQUE"}
 
 
+def _route_fzhei_bold_for_size(
+    rec_ff: str,
+    rec_bold: bool,
+    acceptable: set[str],
+    font_size: Optional[float],
+) -> tuple[str, bool, set[str]]:
+    """Route `('FZHei-B01', True)` at `font_size >= 64` to native `('Source Han Sans SC::Bold', False)`
+    because Qt6 FreeType offscreen rendering silently drops synthetic emboldening at `>= 64px`."""
+    if rec_ff == "FZHei-B01" and rec_bold and font_size is not None and float(font_size) >= 64.0:
+        return "Source Han Sans SC::Bold", False, acceptable
+    return rec_ff, rec_bold, acceptable
+
+
 def recommend_mtui_font_for_prediction(
     pred: dict[str, Any],
     *,
@@ -426,6 +439,7 @@ def recommend_mtui_font_for_prediction(
     bbox_wh: Optional[tuple[float, float]] = None,
     source_text: Optional[str] = None,
     page_wh: Optional[tuple[int, int]] = None,
+    font_size: Optional[float] = None,
 ) -> tuple[str, bool, set[str]]:
     """Return `(recommended_font_family, recommended_bold, acceptable_families_set)` for a YuzuMarker prediction."""
     eff_fam = str(pred.get("neighbor_propagated_family") or pred.get("pred_family") or "ANTIQUE")
@@ -456,7 +470,12 @@ def recommend_mtui_font_for_prediction(
             or float((pred.get("family_probs") or {}).get("KAKU_GOTHIC") or 0.0) >= 0.30
         )
     ):
-        return "FZHei-B01", bool(bold_p >= 0.55), {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"}
+        return _route_fzhei_bold_for_size(
+            "FZHei-B01",
+            bool(bold_p >= 0.55),
+            {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"},
+            font_size,
+        )
 
     if eff_fam == "GUYIN":
         return "Arphic Tankuin Bold GB", False, {"GUYIN"}
@@ -528,7 +547,12 @@ def recommend_mtui_font_for_prediction(
     if eff_fam == "KAKU_GOTHIC":
         # `KakuminPro-Bold` (`カクミン Bold`) is bold emphasis dialogue / narration (`FZHei-B01+B`, `FZZhunYuan-M02+B`, `Source Han Sans`)
         if "kakumin" in top1_font:
-            return "FZHei-B01", bool(bold_p >= 0.55), {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"}
+            return _route_fzhei_bold_for_size(
+                "FZHei-B01",
+                bool(bold_p >= 0.55),
+                {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"},
+                font_size,
+            )
         # `GothicBBB*-Medium` is pure serifless monologue/telepathy sans-serif — NEVER Songti (`MINCHO`)!
         if "gothicbbb" in top1_font:
             return "FZZhunYuan-M02", False, {"ROUND_GOTHIC", "KAKU_GOTHIC", "ANTIQUE"}
@@ -539,7 +563,12 @@ def recommend_mtui_font_for_prediction(
         return "FZZhunYuan-M02", False, {"KAKU_GOTHIC", "ROUND_GOTHIC", "ANTIQUE"}
 
     # ANTIQUE (`-DB`/`-B` commercial dialogue fonts naturally score bold_prob=0.88~1.00; only heavy_p>=0.45 is truly bold)
-    return "FZHei-B01", bool(heavy_p >= 0.45), {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"}
+    return _route_fzhei_bold_for_size(
+        "FZHei-B01",
+        bool(heavy_p >= 0.45),
+        {"ANTIQUE", "KAKU_GOTHIC", "ROUND_GOTHIC"},
+        font_size,
+    )
 
 
 def region_bbox_signature(bbox: list[float]) -> str:

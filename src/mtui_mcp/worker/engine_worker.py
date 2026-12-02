@@ -884,72 +884,73 @@ class EngineRuntime:
 
     def run_cli_pipeline(self, params: dict[str, Any]) -> dict[str, Any]:
         """Execute `python -m manga_translator local` in a clean child process for batch/fresh translation."""
-        self.last_used = time.time()
-        t0 = time.perf_counter()
-        # Flush warm worker GPU models first so the child batch process never collides on 8GB VRAM
-        try:
-            self.release_vram()
-        except Exception:
-            pass
+        with self.lock:
+            self.last_used = time.time()
+            t0 = time.perf_counter()
+            # Flush warm worker GPU models first so the child batch process never collides on 8GB VRAM
+            try:
+                self.release_vram()
+            except Exception:
+                pass
 
-        inputs = params.get("inputs") or []
-        if isinstance(inputs, str):
-            inputs = [inputs]
-        if not inputs:
-            raise ValueError("inputs list is required")
+            inputs = params.get("inputs") or []
+            if isinstance(inputs, str):
+                inputs = [inputs]
+            if not inputs:
+                raise ValueError("inputs list is required")
 
-        cmd = [sys.executable, "-m", "manga_translator", "local", "-i", *[str(x) for x in inputs]]
-        if params.get("output_dir"):
-            cmd.extend(["-o", str(params["output_dir"])])
-        if params.get("config_path"):
-            cmd.extend(["--config", str(params["config_path"])])
-        if params.get("overwrite", True):
-            cmd.append("--overwrite")
-        if params.get("use_gpu") is True:
-            cmd.append("--use-gpu")
-        if params.get("disable_onnx_gpu") is True:
-            cmd.append("--disable-onnx-gpu")
-        if params.get("output_format"):
-            cmd.extend(["--format", str(params["output_format"])])
-        if params.get("batch_size") is not None:
-            cmd.extend(["--batch-size", str(int(params["batch_size"]))])
-        if params.get("attempts") is not None:
-            cmd.extend(["--attempts", str(int(params["attempts"]))])
-        if bool(params.get("subprocess") or params.get("use_subprocess")):
-            cmd.append("--subprocess")
-        if params.get("memory_limit") is not None:
-            cmd.extend(["--memory-limit", str(int(params["memory_limit"]))])
-        if params.get("memory_percent") is not None:
-            cmd.extend(["--memory-percent", str(int(round(float(params["memory_percent"]))))])
-        if params.get("batch_per_restart") is not None:
-            cmd.extend(["--batch-per-restart", str(int(params["batch_per_restart"]))])
+            cmd = [sys.executable, "-m", "manga_translator", "local", "-i", *[str(x) for x in inputs]]
+            if params.get("output_dir"):
+                cmd.extend(["-o", str(params["output_dir"])])
+            if params.get("config_path"):
+                cmd.extend(["--config", str(params["config_path"])])
+            if params.get("overwrite", True):
+                cmd.append("--overwrite")
+            if params.get("use_gpu") is True:
+                cmd.append("--use-gpu")
+            if params.get("disable_onnx_gpu") is True:
+                cmd.append("--disable-onnx-gpu")
+            if params.get("output_format"):
+                cmd.extend(["--format", str(params["output_format"])])
+            if params.get("batch_size") is not None:
+                cmd.extend(["--batch-size", str(int(params["batch_size"]))])
+            if params.get("attempts") is not None:
+                cmd.extend(["--attempts", str(int(params["attempts"]))])
+            if bool(params.get("subprocess") or params.get("use_subprocess")):
+                cmd.append("--subprocess")
+            if params.get("memory_limit") is not None:
+                cmd.extend(["--memory-limit", str(int(params["memory_limit"]))])
+            if params.get("memory_percent") is not None:
+                cmd.extend(["--memory-percent", str(int(round(float(params["memory_percent"]))))])
+            if params.get("batch_per_restart") is not None:
+                cmd.extend(["--batch-per-restart", str(int(params["batch_per_restart"]))])
 
-        env = os.environ.copy()
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["TQDM_DISABLE"] = "1"
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["TQDM_DISABLE"] = "1"
 
-        proc = subprocess.run(
-            cmd,
-            cwd=self.mtui_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=int(params.get("timeout_sec", 1800)),
-        )
-        tail_out = (proc.stdout or "")[-4000:]
-        tail_err = (proc.stderr or "")[-4000:]
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"manga_translator local exited with code {proc.returncode}:\nSTDOUT:\n{tail_out}\nSTDERR:\n{tail_err}"
+            proc = subprocess.run(
+                cmd,
+                cwd=self.mtui_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=int(params.get("timeout_sec", 1800)),
             )
-        return {
-            "status": "ok",
-            "returncode": proc.returncode,
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-            "stdout_tail": tail_out,
-        }
+            tail_out = (proc.stdout or "")[-4000:]
+            tail_err = (proc.stderr or "")[-4000:]
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"manga_translator local exited with code {proc.returncode}:\nSTDOUT:\n{tail_out}\nSTDERR:\n{tail_err}"
+                )
+            return {
+                "status": "ok",
+                "returncode": proc.returncode,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+                "stdout_tail": tail_out,
+            }
 
     def detect_fonts(self, params: dict[str, Any]) -> dict[str, Any]:
         """Run local YuzuMarker ResNet-50 4x Ensemble font detection across a page or chapter and free GPU VRAM."""
@@ -977,246 +978,265 @@ class EngineRuntime:
         from mtui_mcp.path_resolver import list_manga_pages_in_path
         from mtui_mcp.project_store import load_page_json, region_bbox_xyxy, region_center
 
-        self.last_used = time.time()
-        t0 = time.perf_counter()
-        target_path = str(params.get("target_path") or "").strip()
-        if not target_path:
-            raise ValueError("target_path is required for detect_fonts")
-        force_refresh = bool(params.get("force_refresh", False))
+        with self.lock:
+            self.last_used = time.time()
+            t0 = time.perf_counter()
+            target_path = str(params.get("target_path") or "").strip()
+            if not target_path:
+                raise ValueError("target_path is required for detect_fonts")
+            force_refresh = bool(params.get("force_refresh", False))
 
-        mdir = Path(self.mtui_root) / "models" / "yuzumarker"
-        labels_path = mdir / "font-labels-ex.json"
-        ckpts = sorted([p for p in mdir.glob("*.ckpt") if p.stat().st_size > 300_000_000], key=lambda p: p.name)
-        if not labels_path.is_file() or not ckpts:
-            raise FileNotFoundError(
-                f"YuzuMarker models not found under {mdir}. Expected font-labels-ex.json and >=1 ResNet-50 4x .ckpt."
-            )
+            mdir = Path(self.mtui_root) / "models" / "yuzumarker"
+            labels_path = mdir / "font-labels-ex.json"
+            ckpts = sorted([p for p in mdir.glob("*.ckpt") if p.stat().st_size > 300_000_000], key=lambda p: p.name)
+            if not labels_path.is_file() or not ckpts:
+                raise FileNotFoundError(
+                    f"YuzuMarker models not found under {mdir}. Expected font-labels-ex.json and >=1 ResNet-50 4x .ckpt."
+                )
 
-        pages = list_manga_pages_in_path(target_path)
-        if not pages:
-            return {"status": "ok", "scanned_pages": 0, "scanned_regions": 0, "cached_hits": 0, "elapsed_sec": 0.0}
+            pages = list_manga_pages_in_path(target_path)
+            if not pages:
+                return {"status": "ok", "scanned_pages": 0, "scanned_regions": 0, "cached_hits": 0, "elapsed_sec": 0.0}
 
-        # Group pages by work_dir so each work_dir gets its own `.yuzumarker_font_cache.json`
-        caches_by_work: dict[Path, dict[str, Any]] = {}
-        dirty_work_dirs: set[Path] = set()
-        pages_needing_gpu: list[Any] = []
-        cached_hits = 0
+            # Group pages by work_dir so each work_dir gets its own `.yuzumarker_font_cache.json`
+            caches_by_work: dict[Path, dict[str, Any]] = {}
+            dirty_work_dirs: set[Path] = set()
+            pages_needing_gpu: list[Any] = []
+            cached_hits = 0
 
-        for pp in pages:
-            if not pp.json_exists or not pp.display_base_path.is_file():
-                continue
-            if pp.work_dir not in caches_by_work:
-                loaded = load_font_detection_cache(pp.work_dir)
-                try:
-                    loaded_ver = int(loaded.get("version") or 1)
-                except (TypeError, ValueError):
-                    loaded_ver = 1
-                if not isinstance(loaded.get("pages"), dict) or loaded_ver < CACHE_VERSION:
-                    loaded = {"version": CACHE_VERSION, "ensemble_ckpts": [c.name for c in ckpts], "pages": {}}
+            for pp in pages:
+                if not pp.json_exists or not pp.display_base_path.is_file():
+                    continue
+                if pp.work_dir not in caches_by_work:
+                    loaded = load_font_detection_cache(pp.work_dir)
+                    try:
+                        loaded_ver = int(loaded.get("version") or 1)
+                    except (TypeError, ValueError):
+                        loaded_ver = 1
+                    if not isinstance(loaded.get("pages"), dict) or loaded_ver < CACHE_VERSION:
+                        loaded = {"version": CACHE_VERSION, "ensemble_ckpts": [c.name for c in ckpts], "pages": {}}
+                    else:
+                        loaded["version"] = CACHE_VERSION
+                    caches_by_work[pp.work_dir] = loaded
+                _, img_data = load_page_json(pp)
+                regs = img_data.get("regions", [])
+                valid_regs = [
+                    r
+                    for r in regs
+                    if (region_bbox_xyxy(r)[2] - region_bbox_xyxy(r)[0] >= 4)
+                    and (region_bbox_xyxy(r)[3] - region_bbox_xyxy(r)[1] >= 4)
+                ]
+                if not valid_regs:
+                    existing_p = caches_by_work[pp.work_dir]["pages"].get(pp.source_path.stem)
+                    if (
+                        force_refresh
+                        or not isinstance(existing_p, dict)
+                        or existing_p.get("by_bbox_sig")
+                        or existing_p.get("by_ridx")
+                    ):
+                        caches_by_work[pp.work_dir]["pages"][pp.source_path.stem] = {
+                            "by_bbox_sig": {},
+                            "by_ridx": {},
+                        }
+                        dirty_work_dirs.add(pp.work_dir)
+                    continue
+                p_cache = caches_by_work[pp.work_dir]["pages"].get(pp.source_path.stem) or {}
+                by_sig = p_cache.get("by_bbox_sig") or {}
+                if not force_refresh and all(region_bbox_signature(region_bbox_xyxy(r)) in by_sig for r in valid_regs):
+                    cached_hits += len(valid_regs)
                 else:
-                    loaded["version"] = CACHE_VERSION
-                caches_by_work[pp.work_dir] = loaded
-            _, img_data = load_page_json(pp)
-            regs = img_data.get("regions", [])
-            if not regs:
-                continue
-            p_cache = caches_by_work[pp.work_dir]["pages"].get(pp.source_path.stem) or {}
-            by_sig = p_cache.get("by_bbox_sig") or {}
-            if not force_refresh and all(
-                (region_bbox_xyxy(r)[2] - region_bbox_xyxy(r)[0] < 4)
-                or (region_bbox_xyxy(r)[3] - region_bbox_xyxy(r)[1] < 4)
-                or (region_bbox_signature(region_bbox_xyxy(r)) in by_sig)
-                for r in regs
-            ):
-                cached_hits += len(regs)
-            else:
-                pages_needing_gpu.append(pp)
+                    pages_needing_gpu.append(pp)
 
-        scanned_regions = 0
-        nets: list[Any] = []
-        fam_mat = None
-        wt_mat = None
+            scanned_regions = 0
+            nets: list[Any] = []
+            fam_mat = None
+            wt_mat = None
 
-        def _crop_exact_data_py(rgb_arr: np.ndarray, bbox: list[float], delta: float) -> torch.Tensor:
-            ih, iw = rgb_arr.shape[:2]
-            x0 = max(0.0, min(float(iw - 1), float(bbox[0])))
-            y0 = max(0.0, min(float(ih - 1), float(bbox[1])))
-            x1 = max(x0 + 1.0, min(float(iw), float(bbox[2])))
-            y1 = max(y0 + 1.0, min(float(ih), float(bbox[3])))
-            bw, bh = x1 - x0, y1 - y0
-            x0 = max(0, int(round(x0 - delta * bw)))
-            y0 = max(0, int(round(y0 - delta * bh)))
-            x1 = min(iw, int(round(x1 + delta * bw)))
-            y1 = min(ih, int(round(y1 + delta * bh)))
-            pil = Image.fromarray(rgb_arr[y0:y1, x0:x1]).resize((INPUT_SIZE, INPUT_SIZE), Image.Resampling.BILINEAR)
-            arr = np.asarray(pil, dtype=np.float32).transpose(2, 0, 1) / 255.0
-            return torch.from_numpy(arr)
+            def _crop_exact_data_py(rgb_arr: np.ndarray, bbox: list[float], delta: float) -> torch.Tensor:
+                ih, iw = rgb_arr.shape[:2]
+                x0 = max(0.0, min(float(iw - 1), float(bbox[0])))
+                y0 = max(0.0, min(float(ih - 1), float(bbox[1])))
+                x1 = max(x0 + 1.0, min(float(iw), float(bbox[2])))
+                y1 = max(y0 + 1.0, min(float(ih), float(bbox[3])))
+                bw, bh = x1 - x0, y1 - y0
+                x0 = max(0, int(round(x0 - delta * bw)))
+                y0 = max(0, int(round(y0 - delta * bh)))
+                x1 = min(iw, int(round(x1 + delta * bw)))
+                y1 = min(ih, int(round(y1 + delta * bh)))
+                pil = Image.fromarray(rgb_arr[y0:y1, x0:x1]).resize((INPUT_SIZE, INPUT_SIZE), Image.Resampling.BILINEAR)
+                arr = np.asarray(pil, dtype=np.float32).transpose(2, 0, 1) / 255.0
+                return torch.from_numpy(arr)
 
-        try:
-            if pages_needing_gpu:
-                # Release cached LaMa/OCR GPU weights before loading dual ResNet-50 4x checkpoints
-                try:
-                    self.release_vram()
-                except Exception:
-                    pass
-                raw_labels = json.loads(labels_path.read_text(encoding="utf-8"))
-                f2i = {f: i for i, f in enumerate(FAMILY_NAMES)}
-                w2i = {w: i for i, w in enumerate(WEIGHT_NAMES)}
-                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            try:
+                if pages_needing_gpu:
+                    # Release cached LaMa/OCR GPU weights before loading dual ResNet-50 4x checkpoints
+                    try:
+                        self.release_vram()
+                    except Exception:
+                        pass
+                    raw_labels = json.loads(labels_path.read_text(encoding="utf-8"))
+                    f2i = {f: i for i, f in enumerate(FAMILY_NAMES)}
+                    w2i = {w: i for i, w in enumerate(WEIGHT_NAMES)}
+                    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-                fam_mat = torch.zeros((FONT_COUNT, len(FAMILY_NAMES)), dtype=torch.float32, device=device)
-                wt_mat = torch.zeros((FONT_COUNT, len(WEIGHT_NAMES)), dtype=torch.float32, device=device)
-                fam_idx_arr: list[int] = []
-                for i, entry in enumerate(raw_labels):
-                    fn, wn = classify_vcb_font_entry(entry)
-                    fam_idx_arr.append(f2i[fn])
-                    fam_mat[i, f2i[fn]] = 1.0
-                    wt_mat[i, w2i[wn]] = 1.0
+                    fam_mat = torch.zeros((FONT_COUNT, len(FAMILY_NAMES)), dtype=torch.float32, device=device)
+                    wt_mat = torch.zeros((FONT_COUNT, len(WEIGHT_NAMES)), dtype=torch.float32, device=device)
+                    fam_idx_arr: list[int] = []
+                    for i, entry in enumerate(raw_labels):
+                        fn, wn = classify_vcb_font_entry(entry)
+                        fam_idx_arr.append(f2i[fn])
+                        fam_mat[i, f2i[fn]] = 1.0
+                        wt_mat[i, w2i[wn]] = 1.0
 
-                for ckpt_p in ckpts:
-                    raw_ckpt = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
-                    sd = raw_ckpt["state_dict"] if "state_dict" in raw_ckpt else raw_ckpt
-                    clean_sd = {}
-                    for k, v in sd.items():
-                        nk = k
-                        if nk.startswith("model._orig_mod."):
-                            nk = nk[len("model._orig_mod.") :]
-                        elif nk.startswith("model."):
-                            nk = nk[len("model.") :]
-                        if nk.startswith("model."):
-                            clean_sd[nk] = v
-                    out_dim = int(clean_sd["model.fc.weight"].shape[0])
-                    holder = nn.Module()
-                    m_net = resnet50(weights=None)
-                    m_net.fc = nn.Linear(2048, out_dim)
-                    holder.model = m_net
-                    holder.load_state_dict(clean_sd, strict=True)
-                    m_net.eval().to(device)
-                    nets.append(m_net)
-                    del raw_ckpt, sd, clean_sd
+                    for ckpt_p in ckpts:
+                        raw_ckpt = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+                        sd = raw_ckpt["state_dict"] if "state_dict" in raw_ckpt else raw_ckpt
+                        clean_sd = {}
+                        for k, v in sd.items():
+                            nk = k
+                            if nk.startswith("model._orig_mod."):
+                                nk = nk[len("model._orig_mod.") :]
+                            elif nk.startswith("model."):
+                                nk = nk[len("model.") :]
+                            if nk.startswith("model."):
+                                clean_sd[nk] = v
+                        out_dim = int(clean_sd["model.fc.weight"].shape[0])
+                        holder = nn.Module()
+                        m_net = resnet50(weights=None)
+                        m_net.fc = nn.Linear(2048, out_dim)
+                        holder.model = m_net
+                        holder.load_state_dict(clean_sd, strict=True)
+                        m_net.eval().to(device)
+                        nets.append(m_net)
+                        del raw_ckpt, sd, clean_sd
 
-                for pp in pages_needing_gpu:
-                    _, img_data = load_page_json(pp)
-                    regs = img_data.get("regions", [])
-                    rgb = np.asarray(Image.open(pp.display_base_path).convert("RGB"))
-                    crops_tensors: list[torch.Tensor] = []
-                    valid_meta: list[tuple[int, dict[str, Any], list[float], tuple[float, float]]] = []
-                    for ridx, reg in enumerate(regs):
-                        bbox = region_bbox_xyxy(reg)
-                        if bbox[2] - bbox[0] < 4 or bbox[3] - bbox[1] < 4:
+                    for pp in pages_needing_gpu:
+                        _, img_data = load_page_json(pp)
+                        regs = img_data.get("regions", [])
+                        rgb = np.asarray(Image.open(pp.display_base_path).convert("RGB"))
+                        crops_tensors: list[torch.Tensor] = []
+                        valid_meta: list[tuple[int, dict[str, Any], list[float], tuple[float, float]]] = []
+                        for ridx, reg in enumerate(regs):
+                            bbox = region_bbox_xyxy(reg)
+                            if bbox[2] - bbox[0] < 4 or bbox[3] - bbox[1] < 4:
+                                continue
+                            crops_tensors.append(_crop_exact_data_py(rgb, bbox, 0.03))
+                            crops_tensors.append(_crop_exact_data_py(rgb, bbox, 0.08))
+                            valid_meta.append((ridx, reg, bbox, region_center(reg)))
+
+                        if not valid_meta:
+                            caches_by_work[pp.work_dir]["pages"][pp.source_path.stem] = {
+                                "by_bbox_sig": {},
+                                "by_ridx": {},
+                            }
+                            dirty_work_dirs.add(pp.work_dir)
                             continue
-                        crops_tensors.append(_crop_exact_data_py(rgb, bbox, 0.03))
-                        crops_tensors.append(_crop_exact_data_py(rgb, bbox, 0.08))
-                        valid_meta.append((ridx, reg, bbox, region_center(reg)))
 
-                    if not valid_meta:
-                        continue
+                        batch = torch.stack(crops_tensors, dim=0).to(device)
+                        with torch.inference_mode():
+                            prob_sum = None
+                            for m_net in nets:
+                                pr = torch.softmax(m_net(batch)[:, :FONT_COUNT], dim=-1)
+                                prob_sum = pr if prob_sum is None else (prob_sum + pr)
+                            p_ens = prob_sum / float(len(nets))  # type: ignore[operator]
+                            p_reg = p_ens.view(len(valid_meta), 2, FONT_COUNT).mean(dim=1)
+                            f_probs = torch.matmul(p_reg, fam_mat).cpu().numpy()
+                            w_probs = torch.matmul(p_reg, wt_mat).cpu().numpy()
+                            top_v, top_i = torch.topk(p_reg, 5, dim=-1)
+                            top_v_np = top_v.cpu().numpy()
+                            top_i_np = top_i.cpu().numpy()
 
-                    batch = torch.stack(crops_tensors, dim=0).to(device)
-                    with torch.inference_mode():
-                        prob_sum = None
-                        for m_net in nets:
-                            pr = torch.softmax(m_net(batch)[:, :FONT_COUNT], dim=-1)
-                            prob_sum = pr if prob_sum is None else (prob_sum + pr)
-                        p_ens = prob_sum / float(len(nets))  # type: ignore[operator]
-                        p_reg = p_ens.view(len(valid_meta), 2, FONT_COUNT).mean(dim=1)
-                        f_probs = torch.matmul(p_reg, fam_mat).cpu().numpy()
-                        w_probs = torch.matmul(p_reg, wt_mat).cpu().numpy()
-                        top_v, top_i = torch.topk(p_reg, 5, dim=-1)
-                        top_v_np = top_v.cpu().numpy()
-                        top_i_np = top_i.cpu().numpy()
+                        page_recs: list[dict[str, Any]] = []
+                        meta_by_ridx: dict[int, tuple[list[float], str]] = {}
+                        for k, (ridx, reg, bbox, cent) in enumerate(valid_meta):
+                            scanned_regions += 1
+                            fp = {FAMILY_NAMES[j]: round(float(f_probs[k, j]), 4) for j in range(len(FAMILY_NAMES))}
+                            wp = {WEIGHT_NAMES[j]: round(float(w_probs[k, j]), 4) for j in range(len(WEIGHT_NAMES))}
+                            best_fam = max(fp.items(), key=lambda kv: kv[1])[0]
+                            tfonts = [
+                                {
+                                    "font": raw_labels[int(top_i_np[k, j])]["path"].split("/")[-1],
+                                    "family": FAMILY_NAMES[fam_idx_arr[int(top_i_np[k, j])]],
+                                    "prob": round(float(top_v_np[k, j]), 4),
+                                }
+                                for j in range(5)
+                            ]
+                            src_txt = str(reg.get("text") or "").strip()
+                            src_clean = CLEAN_STRIP_RE.sub("", src_txt)
+                            meta_by_ridx[ridx] = (bbox, src_txt)
+                            page_recs.append(
+                                {
+                                    "ridx": ridx,
+                                    "bbox_sig": region_bbox_signature(bbox),
+                                    "n_clean_chars": len(src_clean),
+                                    "center": [round(cent[0], 1), round(cent[1], 1)],
+                                    "pred_family": best_fam,
+                                    "pred_conf": fp[best_fam],
+                                    "family_probs": fp,
+                                    "bold_prob": round(float(wp["bold"] + wp["heavy"]), 4),
+                                    "heavy_prob": round(float(wp["heavy"]), 4),
+                                    "top_fonts": tfonts,
+                                }
+                            )
 
-                    page_recs: list[dict[str, Any]] = []
-                    meta_by_ridx: dict[int, tuple[list[float], str]] = {}
-                    for k, (ridx, reg, bbox, cent) in enumerate(valid_meta):
-                        scanned_regions += 1
-                        fp = {FAMILY_NAMES[j]: round(float(f_probs[k, j]), 4) for j in range(len(FAMILY_NAMES))}
-                        wp = {WEIGHT_NAMES[j]: round(float(w_probs[k, j]), 4) for j in range(len(WEIGHT_NAMES))}
-                        best_fam = max(fp.items(), key=lambda kv: kv[1])[0]
-                        tfonts = [
-                            {
-                                "font": raw_labels[int(top_i_np[k, j])]["path"].split("/")[-1],
-                                "family": FAMILY_NAMES[fam_idx_arr[int(top_i_np[k, j])]],
-                                "prob": round(float(top_v_np[k, j]), 4),
-                            }
-                            for j in range(5)
-                        ]
-                        src_txt = str(reg.get("text") or "").strip()
-                        src_clean = CLEAN_STRIP_RE.sub("", src_txt)
-                        meta_by_ridx[ridx] = (bbox, src_txt)
-                        page_recs.append(
-                            {
-                                "ridx": ridx,
-                                "bbox_sig": region_bbox_signature(bbox),
-                                "n_clean_chars": len(src_clean),
-                                "center": [round(cent[0], 1), round(cent[1], 1)],
-                                "pred_family": best_fam,
-                                "pred_conf": fp[best_fam],
-                                "family_probs": fp,
-                                "bold_prob": round(float(wp["bold"] + wp["heavy"]), 4),
-                                "heavy_prob": round(float(wp["heavy"]), 4),
-                                "top_fonts": tfonts,
-                            }
-                        )
+                        # Same-panel short-box neighbor propagation (`<=2` clean chars & low top1_prob `<0.35` within `195px`)
+                        page_wh_cur = (int(rgb.shape[1]), int(rgb.shape[0]))
+                        for rec in page_recs:
+                            t1_p = float(rec["top_fonts"][0]["prob"]) if rec["top_fonts"] else 0.0
+                            if rec["n_clean_chars"] <= 2 and rec["pred_conf"] < 0.48 and t1_p < 0.35:
+                                cx, cy = rec["center"]
+                                best_nb = None
+                                best_dist = 195.0
+                                for other in page_recs:
+                                    if other["ridx"] == rec["ridx"]:
+                                        continue
+                                    ot1 = float(other["top_fonts"][0]["prob"]) if other["top_fonts"] else 0.0
+                                    if other["n_clean_chars"] >= 3 and other["pred_conf"] >= 0.80 and ot1 >= 0.35:
+                                        d = math.hypot(cx - other["center"][0], cy - other["center"][1])
+                                        if d < best_dist:
+                                            best_dist = d
+                                            best_nb = other
+                                if best_nb is not None and best_nb["pred_family"] != rec["pred_family"]:
+                                    rec["neighbor_propagated_family"] = best_nb["pred_family"]
+                                    rec["neighbor_source_ridx"] = best_nb["ridx"]
+                                    rec["neighbor_dist"] = round(best_dist, 1)
 
-                    # Same-panel short-box neighbor propagation (`<=2` clean chars & low top1_prob `<0.35` within `195px`)
-                    page_wh_cur = (int(rgb.shape[1]), int(rgb.shape[0]))
-                    for rec in page_recs:
-                        t1_p = float(rec["top_fonts"][0]["prob"]) if rec["top_fonts"] else 0.0
-                        if rec["n_clean_chars"] <= 2 and rec["pred_conf"] < 0.48 and t1_p < 0.35:
-                            cx, cy = rec["center"]
-                            best_nb = None
-                            best_dist = 195.0
-                            for other in page_recs:
-                                if other["ridx"] == rec["ridx"]:
-                                    continue
-                                ot1 = float(other["top_fonts"][0]["prob"]) if other["top_fonts"] else 0.0
-                                if other["n_clean_chars"] >= 3 and other["pred_conf"] >= 0.80 and ot1 >= 0.35:
-                                    d = math.hypot(cx - other["center"][0], cy - other["center"][1])
-                                    if d < best_dist:
-                                        best_dist = d
-                                        best_nb = other
-                            if best_nb is not None and best_nb["pred_family"] != rec["pred_family"]:
-                                rec["neighbor_propagated_family"] = best_nb["pred_family"]
-                                rec["neighbor_source_ridx"] = best_nb["ridx"]
-                                rec["neighbor_dist"] = round(best_dist, 1)
+                            rec_bbox, rec_src_txt = meta_by_ridx[rec["ridx"]]
+                            rec_ff, rec_b, _ = recommend_mtui_font_for_prediction(
+                                rec,
+                                bbox_wh=(max(1.0, rec_bbox[2] - rec_bbox[0]), max(1.0, rec_bbox[3] - rec_bbox[1])),
+                                source_text=rec_src_txt,
+                                page_wh=page_wh_cur,
+                            )
+                            rec["recommended_font_family"] = rec_ff
+                            rec["recommended_bold"] = rec_b
 
-                        rec_bbox, rec_src_txt = meta_by_ridx[rec["ridx"]]
-                        rec_ff, rec_b, _ = recommend_mtui_font_for_prediction(
-                            rec,
-                            bbox_wh=(max(1.0, rec_bbox[2] - rec_bbox[0]), max(1.0, rec_bbox[3] - rec_bbox[1])),
-                            source_text=rec_src_txt,
-                            page_wh=page_wh_cur,
-                        )
-                        rec["recommended_font_family"] = rec_ff
-                        rec["recommended_bold"] = rec_b
+                        by_sig_out = {r["bbox_sig"]: r for r in page_recs}
+                        by_ridx_out = {str(r["ridx"]): r for r in page_recs}
+                        caches_by_work[pp.work_dir]["pages"][pp.source_path.stem] = {
+                            "by_bbox_sig": by_sig_out,
+                            "by_ridx": by_ridx_out,
+                        }
+                        dirty_work_dirs.add(pp.work_dir)
 
-                    by_sig_out = {r["bbox_sig"]: r for r in page_recs}
-                    by_ridx_out = {str(r["ridx"]): r for r in page_recs}
-                    caches_by_work[pp.work_dir]["pages"][pp.source_path.stem] = {
-                        "by_bbox_sig": by_sig_out,
-                        "by_ridx": by_ridx_out,
-                    }
-                    dirty_work_dirs.add(pp.work_dir)
+                for wdir in dirty_work_dirs:
+                    save_font_detection_cache_atomic(wdir, caches_by_work[wdir])
+            finally:
+                nets.clear()
+                del fam_mat, wt_mat
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            for wdir in dirty_work_dirs:
-                save_font_detection_cache_atomic(wdir, caches_by_work[wdir])
-        finally:
-            nets.clear()
-            del fam_mat, wt_mat
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        return {
-            "status": "ok",
-            "ensemble_models": [c.name for c in ckpts],
-            "scanned_pages": len(pages_needing_gpu),
-            "scanned_regions": scanned_regions,
-            "cached_hits": cached_hits,
-            "cache_files": [str(w / ".yuzumarker_font_cache.json") for w in caches_by_work],
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
+            return {
+                "status": "ok",
+                "ensemble_models": [c.name for c in ckpts],
+                "scanned_pages": len(pages_needing_gpu),
+                "scanned_regions": scanned_regions,
+                "cached_hits": cached_hits,
+                "cache_files": [str(w / ".yuzumarker_font_cache.json") for w in caches_by_work],
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
 
 
 def main() -> None:

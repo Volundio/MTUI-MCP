@@ -6,8 +6,9 @@ import json
 import math
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -475,6 +476,92 @@ _INHERENTLY_HEAVY_NO_BOLD_KEYS = (
     "zhsrxt",
 )
 _NO_FAUX_BOLD_REQUIRED_KEYS = _INHERENTLY_HEAVY_NO_BOLD_KEYS + ("fzbeiweikaishu",)
+_MULTIWEIGHT_NATIVE_BOLD_BASES = (
+    "source han sans",
+    "source han serif",
+    "resource han rounded",
+    "noto sans",
+    "noto serif",
+    "microsoft yahei",
+    "arial",
+    "segoe",
+    "times new roman",
+)
+_PINNED_NON_BOLD_STYLE_SUFFIXES = (
+    "::regular",
+    "::medium",
+    "::light",
+    "::normal",
+    "::demilight",
+    "::extralight",
+    "::semibold",
+    "::thin",
+)
+
+
+def _audit_region_large_bold_and_thin_dash(r_idx: int, reg: dict[str, Any], default_font_family: str = "") -> list[dict[str, Any]]:
+    """Emit advisory warnings for Qt6 `>=64px` synthetic-bold dropout and stroked small-`font_size` thin-dash halo dropout."""
+    out: list[dict[str, Any]] = []
+    vis_txt_f = visible_text_of_region(reg).strip()
+    if not vis_txt_f:
+        return out
+
+    eff_ff = str(reg.get("font_family") or default_font_family or "FZHei-B01").strip() or "FZHei-B01"
+    eff_ff_l = eff_ff.lower()
+    fs_chk = int(round(float(reg.get("font_size") or 16)))
+
+    if (
+        fs_chk >= 64
+        and region_is_bold(reg)
+        and not any(k in eff_ff_l for k in _NO_FAUX_BOLD_REQUIRED_KEYS)
+        and "fzzhunyuan-m02" not in eff_ff_l
+    ):
+        has_pinned_non_bold = any(eff_ff_l.endswith(sfx) for sfx in _PINNED_NON_BOLD_STYLE_SUFFIXES)
+        base_ff_l = eff_ff_l.split("::")[0].strip()
+        has_native_bold_face = (not has_pinned_non_bold) and any(k in base_ff_l for k in _MULTIWEIGHT_NATIVE_BOLD_BASES)
+        if not has_native_bold_face:
+            out.append(
+                {
+                    "severity": "warning",
+                    "category": "qt_synthetic_bold_dropped_large_size",
+                    "region_index": int(r_idx),
+                    "font_size": fs_chk,
+                    "font_family": eff_ff,
+                    "recommended_font_family": "Source Han Sans SC::Bold",
+                    "recommended_bold": False,
+                    "message": (
+                        f"Region #{r_idx} ({vis_txt_f!r}) sets `bold=True` on single-weight font {eff_ff!r} at "
+                        f"font_size={fs_chk}px (>=64px), where Qt6 FreeType offscreen rendering silently drops synthetic emboldening "
+                        "to 1.00x regular weight! Switch to native bold `'Source Han Sans SC::Bold'` with `bold=False` "
+                        "(or a style-matched native heavy font such as `'FZCuSong-B09'` / `'FZLanTingYuan-B-GBK'` / `'FZJianZhi-M23'`)."
+                    ),
+                }
+            )
+
+    sw_chk = float(reg.get("stroke_width", 0.0) or 0.0)
+    disable_border = bool(reg.get("disable_font_border", False))
+    if (
+        sw_chk >= 0.15
+        and not disable_border
+        and any(ch in vis_txt_f for ch in "│︱︲")
+        and (fs_chk <= 26 or (sw_chk >= 0.20 and fs_chk <= 32))
+    ):
+        bad_dashes = "".join(sorted({ch for ch in vis_txt_f if ch in "│︱︲"}))
+        out.append(
+            {
+                "severity": "warning",
+                "category": "thin_dash_stroke_dropout_risk",
+                "region_index": int(r_idx),
+                "font_size": fs_chk,
+                "stroke_width": round(sw_chk, 3),
+                "message": (
+                    f"Region #{r_idx} ({vis_txt_f!r}) renders thin vertical dash {bad_dashes!r} at font_size={fs_chk}px "
+                    f"with stroke_width={sw_chk:.2f}: sub-pixel stem alpha (<128) risks losing its stroke halo in Qt6 composition — "
+                    "apply `richtext.v1` `transform.scaleX=1.6` on the dash span or use heavy vertical bar `'┃┃'` (U+2503) if halo drops!"
+                ),
+            }
+        )
+    return out
 
 
 def _analyze_raw_glyph_font_geometry(
@@ -734,34 +821,75 @@ def _estimate_raw_main_char_size(
     bw, bh = x2 - x1, y2 - y1
     vis_t = visible_text_of_region(reg).strip()
     d_r = str(reg.get("direction") or "auto").lower()
-    is_horiz_single = (d_r in ("h", "horizontal", "hr") or (bw > 1.65 * max(bh, 1) and "\n" not in vis_t)) and "\n" not in vis_t
-    if is_horiz_single and bw >= 28 and bh >= 16:
-        h, w = base_gray.shape[:2]
-        sx1, sy1 = max(0, x1), max(0, y1)
-        sx2, sy2 = min(w, x2), min(h, y2)
-        sub = base_gray[sy1:sy2, sx1:sx2]
-        if sub.size > 0 and float(np.percentile(sub, 80)) >= 220.0:
-            fg = (sub < 140).astype(np.uint8)
-            if inp_gray is not None and inp_gray.shape == base_gray.shape:
-                sub_i = inp_gray[sy1:sy2, sx1:sx2]
-                fg[(sub_i < 130) & ((sub_i.astype(np.int16) - sub.astype(np.int16)) < 45)] = 0
-            row_proj = np.sum(fg, axis=1)
-            act_y = row_proj >= max(3, int(0.04 * fg.shape[1]))
-            spans_y: list[int] = []
-            in_s = False
-            s0 = 0
-            for yi, v in enumerate(act_y):
-                if v and not in_s:
-                    s0 = yi
-                    in_s = True
-                elif not v and in_s:
-                    if yi - s0 >= 8:
-                        spans_y.append(yi - s0)
+    is_multi_line = "\n" in vis_t
+    is_horiz = d_r in ("h", "horizontal", "hr") or (d_r == "auto" and bw > 1.65 * max(bh, 1) and not is_multi_line)
+    if is_horiz:
+        if bw >= 28 and bh >= 16:
+            h, w = base_gray.shape[:2]
+            sx1, sy1 = max(0, x1), max(0, y1)
+            sx2, sy2 = min(w, x2), min(h, y2)
+            sub = base_gray[sy1:sy2, sx1:sx2]
+            if sub.size > 0 and float(np.percentile(sub, 80)) < 220.0:
+                px1, py1 = max(0, x1 - 6), max(0, y1 - 6)
+                px2, py2 = min(w, x2 + 6), min(h, y2 + 6)
+                sub_pad = base_gray[py1:py2, px1:px2]
+                if sub_pad.size > 0 and float(np.percentile(sub_pad, 90)) >= 225.0:
+                    sx1, sy1, sx2, sy2 = px1, py1, px2, py2
+                    sub = sub_pad
+            if sub.size > 0 and (float(np.percentile(sub, 80)) >= 220.0 or float(np.percentile(sub, 90)) >= 225.0):
+                fg = (sub < 140).astype(np.uint8)
+                if inp_gray is not None and inp_gray.shape == base_gray.shape:
+                    sub_i = inp_gray[sy1:sy2, sx1:sx2]
+                    fg[(sub_i < 130) & ((sub_i.astype(np.int16) - sub.astype(np.int16)) < 45)] = 0
+
+                def _extract_horiz_row_spans(fg_arr: np.ndarray) -> list[int]:
+                    r_proj = np.sum(fg_arr, axis=1)
+                    act = r_proj >= max(3, int(0.04 * fg_arr.shape[1]))
+                    if is_multi_line:
+                        act = (
+                            cv2.morphologyEx(
+                                act.astype(np.uint8).reshape(-1, 1),
+                                cv2.MORPH_CLOSE,
+                                np.ones((3, 1), np.uint8),
+                            ).ravel()
+                            > 0
+                        )
+                    out_spans: list[int] = []
                     in_s = False
-            if in_s and len(act_y) - s0 >= 8:
-                spans_y.append(len(act_y) - s0)
-            if spans_y:
-                return float(max(spans_y))
+                    s0 = 0
+                    for yi, v in enumerate(act):
+                        if v and not in_s:
+                            s0 = yi
+                            in_s = True
+                        elif not v and in_s:
+                            if yi - s0 >= 8:
+                                out_spans.append(yi - s0)
+                            in_s = False
+                    if in_s and len(act) - s0 >= 8:
+                        out_spans.append(len(act) - s0)
+                    return out_spans
+
+                spans_y = _extract_horiz_row_spans(fg)
+                if len(spans_y) == 1 and (is_multi_line or bh >= 44):
+                    # Only strip full-height vertical stems in the outer left/right bracket margins (`【…】`)
+                    # AND only adopt the stripped result if doing so genuinely uncovers >=2 horizontal text rows!
+                    edge_w = min(32, max(10, int(0.14 * fg.shape[1])))
+                    col_cov = np.sum(fg, axis=0)
+                    full_h_col = col_cov >= 0.80 * fg.shape[0]
+                    edge_mask = np.zeros(fg.shape[1], dtype=bool)
+                    edge_mask[:edge_w] = True
+                    edge_mask[max(0, fg.shape[1] - edge_w) :] = True
+                    if np.any(full_h_col & edge_mask):
+                        fg_nobrk = fg.copy()
+                        fg_nobrk[:, full_h_col & edge_mask] = 0
+                        spans_nobrk = _extract_horiz_row_spans(fg_nobrk)
+                        if len(spans_nobrk) >= 2:
+                            spans_y = spans_nobrk
+                if spans_y:
+                    return float(np.median(spans_y)) if (is_multi_line or len(spans_y) >= 2) else float(max(spans_y))
+        if is_multi_line:
+            # Never fall through to `axis=0` vertical-column geometry on multi-line horizontal boxes!
+            return 0.0
     geom = pre_geom if pre_geom is not None else _analyze_raw_glyph_font_geometry(base_gray, inp_gray, reg)
     if geom is not None:
         return float(geom["cw"])
@@ -997,6 +1125,7 @@ def _detect_structural_and_border_cv_issues(
                     ),
                 }
             )
+        findings.extend(_audit_region_large_bold_and_thin_dash(r_idx, reg))
         # Skip dense novel/colophon text blocks (>80 visible chars) for dialogue bubble font-geometry checks
         if len(vis_txt_f) > 80:
             continue
@@ -1020,6 +1149,7 @@ def _detect_structural_and_border_cv_issues(
             src_txt_ym = str(reg.get("text") or "").strip()
             shw_ym = reg_stroke_hw.get(r_idx)
             stem_ym = reg_stem_hw.get(r_idx, 0.0)
+            fs_ym = float(reg.get("font_size") or 16)
             rec_ff, rec_bold, acceptable_fams = recommend_mtui_font_for_prediction(
                 ym_pred,
                 raw_stroke_hw=shw_ym,
@@ -1027,6 +1157,7 @@ def _detect_structural_and_border_cv_issues(
                 bbox_wh=reg_wh_ym,
                 source_text=src_txt_ym,
                 page_wh=(w, h),
+                font_size=fs_ym,
             )
             narrow_kana_stretch = is_narrow_kana_stretch_suspect(
                 ym_pred,
@@ -1465,6 +1596,17 @@ def _detect_structural_and_border_cv_issues(
                             min(
                                 (bw_lim * 0.74) / max(len(lns_s) * lsp_s, 1.0),
                                 (bh_lim * 0.74) / max(max(_count_vertical_cells_in_line(ln) for ln in lns_s) * csp_s, 1.0),
+                            )
+                        ),
+                    )
+                else:
+                    max_line_chars = max((len(ln) for ln in lns_s), default=1)
+                    cap_fs = min(
+                        max(cap_fs, int(round(min(bw_lim, bh_lim) * 0.55))) if vis_s_cells <= 3 else cap_fs,
+                        int(
+                            min(
+                                (bw_lim * 0.80) / max(max_line_chars * csp_s, 1.0),
+                                (bh_lim * 0.76) / max(len(lns_s) * lsp_s, 1.0),
                             )
                         ),
                     )
@@ -2326,7 +2468,7 @@ def _detect_structural_and_border_cv_issues(
     return findings
 
 
-def audit_single_page(
+def _audit_single_page_with_meta(
     paths: PagePaths,
     *,
     check_inpaint_cv: bool = True,
@@ -2336,7 +2478,9 @@ def audit_single_page(
     default_alignment: str = "",
     yuzumarker_page_cache: Optional[dict[str, Any]] = None,
     glossary_terms: Optional[tuple[GlossaryTerm, ...]] = None,
-) -> dict[str, Any]:
+    _config_align_checked: bool = False,
+    _load_ym_cache_if_none: bool = True,
+) -> tuple[dict[str, Any], int, list[dict[str, Any]]]:
     issues: list[dict[str, Any]] = []
 
     if not paths.json_exists:
@@ -2348,13 +2492,17 @@ def audit_single_page(
                 "message": "No *_translations.json found for this page (ensure '图片可编辑 / save_text' was enabled).",
             }
         )
-        return {
-            "page_name": paths.source_path.name,
-            "source_path": str(paths.source_path),
-            "region_count": 0,
-            "issue_count": len(issues),
-            "issues": issues,
-        }
+        return (
+            {
+                "page_name": paths.source_path.name,
+                "source_path": str(paths.source_path),
+                "region_count": 0,
+                "issue_count": len(issues),
+                "issues": issues,
+            },
+            0,
+            [],
+        )
 
     _, image_data = load_page_json(paths)
     regions = image_data.get("regions", [])
@@ -2389,7 +2537,7 @@ def audit_single_page(
     font_missing_map: dict[str, set[str]] = {}
     eff_glossary = load_active_glossary_terms() if glossary_terms is None else glossary_terms
     eff_default_align = (default_alignment or "").strip().lower()
-    if not eff_default_align:
+    if not eff_default_align and not _config_align_checked:
         try:
             cfg_al = str((get_runtime_settings().load_mtui_config_dict().get("render") or {}).get("alignment") or "").strip().lower()
             if cfg_al in ("left", "center", "right", "auto"):
@@ -2849,7 +2997,7 @@ def audit_single_page(
         mask_u8 = decode_mask_base64(image_data.get("mask_raw"), base_rgb.shape[:2])
         cv_findings = _detect_residual_ink_around_regions(base_rgb, inpainted_rgb, mask_u8, regions)
         issues.extend(cv_findings)
-        if yuzumarker_page_cache is None:
+        if yuzumarker_page_cache is None and _load_ym_cache_if_none:
             w_cache = load_font_detection_cache(paths.work_dir)
             yuzumarker_page_cache = (w_cache.get("pages") or {}).get(paths.source_path.stem)
         struct_findings = _detect_structural_and_border_cv_issues(
@@ -2862,14 +3010,95 @@ def audit_single_page(
             yuzumarker_page_cache=yuzumarker_page_cache,
         )
         issues.extend(struct_findings)
+    else:
+        for r_idx_fb, reg_fb in enumerate(regions):
+            issues.extend(_audit_region_large_bold_and_thin_dash(r_idx_fb, reg_fb, default_font_family))
 
-    return {
-        "page_name": paths.source_path.name,
-        "source_path": str(paths.source_path),
-        "region_count": len(regions),
-        "issue_count": len(issues),
-        "issues": issues,
-    }
+    return (
+        {
+            "page_name": paths.source_path.name,
+            "source_path": str(paths.source_path),
+            "region_count": len(regions),
+            "issue_count": len(issues),
+            "issues": issues,
+        },
+        img_h,
+        regions,
+    )
+
+
+def audit_single_page(
+    paths: PagePaths,
+    *,
+    check_inpaint_cv: bool = True,
+    check_font_glyphs: bool = True,
+    default_font_family: str = "",
+    default_target_lang: str = "CHS",
+    default_alignment: str = "",
+    yuzumarker_page_cache: Optional[dict[str, Any]] = None,
+    glossary_terms: Optional[tuple[GlossaryTerm, ...]] = None,
+) -> dict[str, Any]:
+    rep, _, _ = _audit_single_page_with_meta(
+        paths,
+        check_inpaint_cv=check_inpaint_cv,
+        check_font_glyphs=check_font_glyphs,
+        default_font_family=default_font_family,
+        default_target_lang=default_target_lang,
+        default_alignment=default_alignment,
+        yuzumarker_page_cache=yuzumarker_page_cache,
+        glossary_terms=glossary_terms,
+    )
+    return rep
+
+
+def _filter_manga_pages_subset(
+    all_pages: list[PagePaths],
+    *,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+) -> list[PagePaths]:
+    """Filter sorted chapter pages by 1-based `[page_start..page_end]` and/or `pages` (1-based ints/numeric strings or stems/filenames)."""
+    if pages is None and page_start is None and page_end is None:
+        return all_pages
+
+    lo = int(page_start) if page_start is not None else 1
+    hi = int(page_end) if page_end is not None else len(all_pages)
+
+    wanted_nums: set[int] = set()
+    wanted_names: set[str] = set()
+    has_page_list = pages is not None
+    if pages is not None:
+        raw_items: Sequence[int | str] = [pages] if isinstance(pages, str) else pages
+        for tok in raw_items:
+            if isinstance(tok, int) and not isinstance(tok, bool):
+                wanted_nums.add(int(tok))
+                continue
+            for sub in str(tok).split(","):
+                t = sub.strip()
+                if not t:
+                    continue
+                if t.isdigit():
+                    wanted_nums.add(int(t))
+                else:
+                    wanted_names.add(t.lower())
+                    stem_l = Path(t).stem.lower()
+                    if stem_l and not stem_l.isdigit():
+                        wanted_names.add(stem_l)
+
+    selected: list[PagePaths] = []
+    for p_no, p in enumerate(all_pages, 1):
+        if p_no < lo or p_no > hi:
+            continue
+        if has_page_list:
+            if (
+                p_no not in wanted_nums
+                and p.source_path.name.lower() not in wanted_names
+                and p.source_path.stem.lower() not in wanted_names
+            ):
+                continue
+        selected.append(p)
+    return selected
 
 
 def run_qa_audit(
@@ -2880,46 +3109,73 @@ def run_qa_audit(
     only_pages_with_issues: bool = False,
     force_yuzumarker: bool = False,
     glossary_file: Optional[str | Path] = None,
+    pages: Optional[Sequence[int | str]] = None,
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Run automated QA audit across a manga page or entire chapter folder."""
-    pages = list_manga_pages_in_path(target_path)
+    """Run automated QA audit across a manga page or entire chapter folder (with optional page-subset filtering)."""
+    all_pages = list_manga_pages_in_path(target_path)
+    is_subset = pages is not None or page_start is not None or page_end is not None
+    target_pages = _filter_manga_pages_subset(all_pages, pages=pages, page_start=page_start, page_end=page_end)
+
     mtui_cfg = get_runtime_settings().load_mtui_config_dict()
     default_font = str((mtui_cfg.get("render") or {}).get("font_family") or "")
     default_lang = str((mtui_cfg.get("translator") or {}).get("target_lang") or "CHS")
     default_align = str((mtui_cfg.get("render") or {}).get("alignment") or "").strip().lower()
     active_glossary = load_active_glossary_terms(glossary_file)
 
-    # Ensure local YuzuMarker 4x Ensemble font cache is populated in production runs
+    models_avail = bool(yuzumarker_models_available())
+    ym_scan_meta: dict[str, Any] = {
+        "force_requested": bool(force_yuzumarker),
+        "attempted": False,
+        "succeeded": True,
+        "models_available": models_avail,
+        "error": None,
+    }
+
+    # Load each `work_dir`'s `.yuzumarker_font_cache.json` at most ONCE across all audited pages
     ym_caches_by_work: dict[Path, dict[str, Any]] = {}
-    if check_inpaint_cv and pages and yuzumarker_models_available():
-        for p in pages:
+    if (check_inpaint_cv or force_yuzumarker) and target_pages:
+        for p in target_pages:
             if p.work_dir not in ym_caches_by_work:
                 ym_caches_by_work[p.work_dir] = load_font_detection_cache(p.work_dir)
+
+    if force_yuzumarker and not models_avail:
+        ym_scan_meta["succeeded"] = False
+        ym_scan_meta["error"] = (
+            "YuzuMarker models (font-labels-ex.json and >=300MB ResNet-50 4x .ckpt) not found under MTUI_ROOT/models/yuzumarker."
+        )
+    elif models_avail and target_pages and (check_inpaint_cv or force_yuzumarker):
         needs_scan = any(
             p.json_exists
             and (
                 int(ym_caches_by_work[p.work_dir].get("version") or 1) < CACHE_VERSION
                 or p.source_path.stem not in (ym_caches_by_work[p.work_dir].get("pages") or {})
             )
-            for p in pages
+            for p in target_pages
         )
         if force_yuzumarker or (needs_scan and "PYTEST_CURRENT_TEST" not in os.environ):
+            ym_scan_meta["attempted"] = True
+            scan_target: str | Path = (
+                target_pages[0].source_path if (is_subset and len(target_pages) == 1) else target_path
+            )
             try:
                 from .worker.client import get_worker_client
 
-                get_worker_client().detect_fonts(target_path, force_refresh=force_yuzumarker)
-                ym_caches_by_work = {w: load_font_detection_cache(w) for w in ym_caches_by_work}
-            except Exception:
-                pass
+                scan_res = get_worker_client().detect_fonts(scan_target, force_refresh=force_yuzumarker)
+                if isinstance(scan_res, dict) and str(scan_res.get("status") or "ok").lower() == "error":
+                    ym_scan_meta["succeeded"] = False
+                    ym_scan_meta["error"] = str(scan_res.get("error") or "detect_fonts returned status=error")
+                else:
+                    ym_scan_meta["succeeded"] = True
+                    ym_caches_by_work = {w: load_font_detection_cache(w) for w in ym_caches_by_work}
+            except Exception as exc:
+                ym_scan_meta["succeeded"] = False
+                ym_scan_meta["error"] = str(exc)
 
-    page_reports: list[dict[str, Any]] = []
-    counts_by_category: dict[str, int] = {}
-    total_issues = 0
-
-    all_reports: list[tuple[PagePaths, dict[str, Any]]] = []
-    for p in pages:
+    def _audit_one(p: PagePaths) -> tuple[PagePaths, dict[str, Any], int, list[dict[str, Any]]]:
         p_ym_cache = ((ym_caches_by_work.get(p.work_dir) or {}).get("pages") or {}).get(p.source_path.stem)
-        rep = audit_single_page(
+        rep, ph_val, pregs_val = _audit_single_page_with_meta(
             p,
             check_inpaint_cv=check_inpaint_cv,
             check_font_glyphs=check_font_glyphs,
@@ -2928,24 +3184,24 @@ def run_qa_audit(
             default_alignment=default_align,
             yuzumarker_page_cache=p_ym_cache,
             glossary_terms=active_glossary,
+            _config_align_checked=True,
+            _load_ym_cache_if_none=False,
         )
-        all_reports.append((p, rep))
+        return p, rep, ph_val, pregs_val
 
-    # Cross-page repeated top/bottom margin running series-title detector (`图4`, even when volume digits are omitted!)
-    if len(all_reports) >= 4:
+    if len(target_pages) >= 4:
+        max_workers = min(6, os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            all_reports_meta = list(pool.map(_audit_one, target_pages))
+    else:
+        all_reports_meta = [_audit_one(p) for p in target_pages]
+
+    # Cross-page repeated top/bottom margin running series-title detector (`图4`, zero redundant disk I/O!)
+    if len(all_reports_meta) >= 4:
         margin_groups: dict[str, list[tuple[dict[str, Any], int, str, str]]] = {}
-        for p, rep in all_reports:
-            if not p.json_exists or not p.display_base_path.is_file():
+        for p, rep, ph, pregs in all_reports_meta:
+            if not p.json_exists or ph <= 0 or not pregs:
                 continue
-            try:
-                from PIL import Image as _PILImage
-
-                with _PILImage.open(p.display_base_path) as _im:
-                    _, ph = _im.size
-            except Exception:
-                continue
-            _, pdata = load_page_json(p)
-            pregs = pdata.get("regions", [])
             already_hdr = {iss.get("region_index") for iss in rep["issues"] if iss.get("category") == "running_header_book_title"}
             for r_idx, reg in enumerate(pregs):
                 if r_idx in already_hdr:
@@ -2982,12 +3238,15 @@ def run_qa_audit(
                     )
                     rep["issue_count"] = len(rep["issues"])
 
+    page_reports: list[dict[str, Any]] = []
+    counts_by_category: dict[str, int] = {}
+    total_issues = 0
     error_count = 0
     warning_count = 0
     info_count = 0
     errors_by_category: dict[str, int] = {}
 
-    for _, rep in all_reports:
+    for _, rep, _, _ in all_reports_meta:
         total_issues += rep["issue_count"]
         for iss in rep["issues"]:
             cat = iss["category"]
@@ -3004,13 +3263,14 @@ def run_qa_audit(
             page_reports.append(rep)
 
     return {
-        "audited_pages": len(pages),
+        "audited_pages": len(target_pages),
         "total_issues": total_issues,
         "error_count": error_count,
         "warning_count": warning_count,
         "info_count": info_count,
         "issues_by_category": counts_by_category,
         "errors_by_category": errors_by_category,
+        "yuzumarker_scan": ym_scan_meta,
         "pages": page_reports,
     }
 
