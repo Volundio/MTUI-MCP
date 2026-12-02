@@ -23,10 +23,11 @@ from __future__ import annotations
 import copy
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 RICH_TEXT_FORMAT = "richtext.v1"
 _BR_RE = re.compile(r"(?:\[BR\]|<br\s*/?>|【BR】|\r\n|\r|\n)", re.IGNORECASE)
@@ -565,6 +566,45 @@ def set_region_whole_bold(region: dict[str, Any], bold: bool) -> None:
                 region.pop("translation_rich", None)
 
 
+def _is_punct_or_symbol_char(ch: str) -> bool:
+    """Return True if ``ch`` is a Unicode punctuation or symbol character (categories ``P*`` or ``S*``)."""
+    return bool(ch) and ch != "\n" and unicodedata.category(ch)[:1] in ("P", "S")
+
+
+def _strip_font_family_from_style(style: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Return a normalized copy of ``style`` with ``fontFamily`` removed."""
+    if not style or not isinstance(style, dict) or "fontFamily" not in style:
+        return copy.deepcopy(style) if isinstance(style, dict) else {}
+    cleaned = copy.deepcopy(style)
+    cleaned.pop("fontFamily", None)
+    return validate_and_normalize_style(cleaned)
+
+
+def _is_punct_only_font_override(cells: list[_CharCell], idx: int) -> bool:
+    """Return True if ``cells[idx]`` carries a ``fontFamily`` override restricted to a punctuation/symbol-only run."""
+    if not (0 <= idx < len(cells)):
+        return False
+    target = cells[idx]
+    if not _is_punct_or_symbol_char(target.char):
+        return False
+    ff = str(target.style.get("fontFamily") or "").strip()
+    if not ff:
+        return False
+
+    left = idx
+    while left > 0 and cells[left - 1].char != "\n" and str(cells[left - 1].style.get("fontFamily") or "").strip() == ff:
+        left -= 1
+    right = idx
+    while (
+        right + 1 < len(cells)
+        and cells[right + 1].char != "\n"
+        and str(cells[right + 1].style.get("fontFamily") or "").strip() == ff
+    ):
+        right += 1
+
+    return all(_is_punct_or_symbol_char(cells[k].char) for k in range(left, right + 1))
+
+
 def sync_region_text_update(
     region: dict[str, Any],
     new_text: str,
@@ -596,33 +636,57 @@ def sync_region_text_update(
                 if tag == "equal":
                     updated_cells.extend(cells[i1:i2])
                 elif tag in ("replace", "insert"):
-                    # Inherit style from replaced span if uniform, else from adjacent character
+                    # Inherit style from replaced span (preferring non-punctuation-fallback cells), else adjacent character
+                    ref_is_punct_fb = False
+                    ref_char = ""
                     if tag == "replace" and i2 > i1:
-                        non_nl = [c for c in cells[i1:i2] if c.char != "\n"]
-                        inh_style = copy.deepcopy(non_nl[0].style) if non_nl else {}
-                        same_node = non_nl[0].node if (non_nl and all(c.node is non_nl[0].node for c in non_nl)) else None
+                        non_nl_indices = [k for k in range(i1, i2) if cells[k].char != "\n"]
+                        if non_nl_indices:
+                            non_punct_fb_indices = [
+                                k for k in non_nl_indices if not _is_punct_only_font_override(cells, k)
+                            ]
+                            if non_punct_fb_indices:
+                                ref_idx = non_punct_fb_indices[0]
+                            else:
+                                ref_idx = non_nl_indices[0]
+                                ref_is_punct_fb = True
+                                ref_char = cells[ref_idx].char
+                            inh_style = copy.deepcopy(cells[ref_idx].style)
+                            first_node = cells[non_nl_indices[0]].node
+                            same_node = (
+                                first_node if all(cells[k].node is first_node for k in non_nl_indices) else None
+                            )
+                        else:
+                            inh_style = {}
+                            same_node = None
                     else:
                         ref_idx = i1 - 1 if i1 > 0 else (i1 if i1 < len(cells) else -1)
-                        inh_style = (
-                            copy.deepcopy(cells[ref_idx].style)
-                            if (0 <= ref_idx < len(cells) and cells[ref_idx].char != "\n")
-                            else {}
-                        )
+                        if 0 <= ref_idx < len(cells) and cells[ref_idx].char != "\n":
+                            inh_style = copy.deepcopy(cells[ref_idx].style)
+                            if _is_punct_only_font_override(cells, ref_idx):
+                                ref_is_punct_fb = True
+                                ref_char = cells[ref_idx].char
+                        else:
+                            inh_style = {}
                         same_node = (
                             cells[ref_idx].node
                             if (0 < i1 < len(cells) and cells[i1 - 1].node is cells[i1].node)
                             else None
                         )
                     for ch in clean_new[j1:j2]:
-                        cell_style = (
-                            {}
-                            if ch == "\n"
-                            else (
-                                strip_rotation_from_style(inh_style)
-                                if ch in ALREADY_VERTICAL_GLYPHS
+                        if ch == "\n":
+                            cell_style: dict[str, Any] = {}
+                        else:
+                            base_cell_style = (
+                                _strip_font_family_from_style(inh_style)
+                                if (ref_is_punct_fb and ch != ref_char)
                                 else copy.deepcopy(inh_style)
                             )
-                        )
+                            cell_style = (
+                                strip_rotation_from_style(base_cell_style)
+                                if ch in ALREADY_VERTICAL_GLYPHS
+                                else base_cell_style
+                            )
                         updated_cells.append(
                             _CharCell(
                                 ch,
@@ -657,6 +721,56 @@ def sanitize_vertical_richtext_rotations(region: dict[str, Any]) -> bool:
     if not changed:
         return False
     storage_txt = str(region.get("translation", "") or "")
+    rebuilt = _rebuild_document(cells)
+    if document_has_nontrivial_styling(rebuilt, storage_txt):
+        region["translation_rich"] = rebuilt
+    else:
+        region.pop("translation_rich", None)
+    return True
+
+
+def reconcile_punctuation_fallback_spans(
+    region: dict[str, Any],
+    needs_fallback_fn: Callable[[str, str], bool],
+    pick_fallback_fn: Callable[[str, str], str],
+    auto_fallback_fonts: Optional[frozenset[str]] = None,
+) -> bool:
+    """Strip or refresh obsolete punctuation-only ``style.fontFamily`` overrides when ``region['font_family']`` changes."""
+    base_ff = str(region.get("font_family") or "").strip()
+    if not base_ff:
+        return False
+    rich = region.get("translation_rich")
+    if not is_rich_text_document(rich):
+        return False
+
+    cells = _flatten_document(rich)
+    if not cells:
+        return False
+
+    punct_override_indices = [idx for idx in range(len(cells)) if _is_punct_only_font_override(cells, idx)]
+    if not punct_override_indices:
+        return False
+
+    auto_norm = {f.strip().casefold() for f in (auto_fallback_fonts or frozenset())}
+    changed = False
+    for idx in punct_override_indices:
+        c = cells[idx]
+        cur_ff = str(c.style.get("fontFamily") or "").strip()
+        if not needs_fallback_fn(base_ff, c.char):
+            c.style = _strip_font_family_from_style(c.style)
+            changed = True
+        elif auto_norm and cur_ff.casefold() in auto_norm:
+            new_fb = pick_fallback_fn(base_ff, c.char)
+            if new_fb and new_fb != cur_ff:
+                merged = copy.deepcopy(c.style)
+                merged["fontFamily"] = new_fb
+                c.style = validate_and_normalize_style(merged)
+                changed = True
+
+    if not changed:
+        return False
+
+    storage_txt = str(region.get("translation", "") or plain_to_storage_br("".join(c.char for c in cells)))
     rebuilt = _rebuild_document(cells)
     if document_has_nontrivial_styling(rebuilt, storage_txt):
         region["translation_rich"] = rebuilt

@@ -34,6 +34,7 @@ from .richtext_builder import (
     is_rich_text_document,
     normalize_hex_color,
     plain_to_storage_br,
+    reconcile_punctuation_fallback_spans,
     region_is_bold,
     sanitize_vertical_richtext_rotations,
     set_region_whole_bold,
@@ -366,6 +367,43 @@ def normalize_text_for_direction(text: str, *, is_vertical: bool, font_family: s
     return out
 
 
+_LISU_DOT_FALLBACK_CHARS = frozenset({"·", "・"})
+
+_AUTO_PUNCT_FALLBACK_FONTS = frozenset(
+    {
+        "Source Han Serif CN::Heavy",
+        "Source Han Serif CN::SemiBold",
+        "Source Han Sans SC::Bold",
+        "Resource Han Rounded CN::Bold",
+        "Resource Han Rounded CN::Medium",
+        "FZYaSong-DB-GBK",
+        "FZZhunYuan-M02",
+        "FZBeiWeiKaiShu-S19",
+        "FZHei-B01",
+    }
+)
+
+
+def _is_lisu_font_family(font_family: str) -> bool:
+    """Return True if ``font_family`` resolves to Windows/MTUI ``LiSu`` / ``SIMLI`` (whose ``U+00B7`` is an oversized 0.48em black ball)."""
+    if not font_family:
+        return False
+    family_only = font_family.split("::")[0].strip()
+    family_only = re.sub(r"\s*\[[^\]]+\]\s*$", "", family_only).strip()
+    if family_only.lower().endswith((".ttf", ".otf", ".ttc")):
+        family_only = Path(family_only).stem
+    return family_only.casefold() in ("lisu", "simli", "隶书", "隸書")
+
+
+def _char_needs_punctuation_fallback(font_family: str, ch: str) -> bool:
+    """Return True if punctuation/symbol ``ch`` requires an inline fallback font under ``font_family``."""
+    if not font_family or not ch or unicodedata.category(ch)[:1] not in ("P", "S"):
+        return False
+    if _is_lisu_font_family(font_family) and ch in _LISU_DOT_FALLBACK_CHARS:
+        return True
+    return bool(check_missing_glyphs(font_family, ch))
+
+
 def _pick_punctuation_fallback_font(font_family: str, ch: str) -> str:
     """Return a style-matched complete CJK fallback font for missing/zero-contour punctuation ``ch`` (empty if ``ch`` is alphanumeric/hanzi)."""
     if not ch or unicodedata.category(ch)[:1] not in ("P", "S"):
@@ -379,7 +417,10 @@ def _pick_punctuation_fallback_font(font_family: str, ch: str) -> str:
         cands = ("Resource Han Rounded CN::Bold", "FZZhunYuan-M02", "FZHei-B01")
     elif any(k in fl for k in ("wenkai", "zhunyuan", "lantingyuan", "rounded", "youyuan", "xiaolai", "zhiyi", "yozai")):
         cands = ("FZZhunYuan-M02", "Resource Han Rounded CN::Medium", "FZHei-B01")
-    elif any(k in fl for k in ("lisu", "stliti", "lishu", "隶", "糸柳", "willow", "kai", "weibei", "cangsang", "shuti", "xing", "cao")):
+    elif any(
+        k in fl
+        for k in ("lisu", "simli", "stliti", "lishu", "隶", "隸", "糸柳", "willow", "kai", "weibei", "cangsang", "shuti", "xing", "cao")
+    ):
         cands = ("FZBeiWeiKaiShu-S19", "FZYaSong-DB-GBK", "FZHei-B01")
     else:
         cands = ("Source Han Sans SC::Bold", "FZHei-B01", "FZZhunYuan-M02")
@@ -522,13 +563,24 @@ def save_page_json_atomic(
                     reset_existing=False,
                 )
 
-        # Universal inline `fontFamily` fallback for missing or zero-contour punctuation/symbols (`图2`: `Arphic Tankuin Bold GB` `﹁﹂`, `FZCuSong` `︙`, etc.)!
+        # Universal inline `fontFamily` fallback for missing/zero-contour punctuation/symbols (`图2`: `Arphic Tankuin Bold GB` `﹁﹂`, `FZCuSong` `︙`, and `LiSu` `·`/`・`)!
         if ff_str:
-            missing_syms = check_region_missing_glyphs(rc)
-            if missing_syms:
+            reconcile_punctuation_fallback_spans(
+                rc,
+                _char_needs_punctuation_fallback,
+                _pick_punctuation_fallback_font,
+                _AUTO_PUNCT_FALLBACK_FONTS,
+            )
+            missing_syms_set = set(check_region_missing_glyphs(rc))
+            if _is_lisu_font_family(ff_str):
+                vis_txt = visible_text_of_region(rc)
+                for dot_ch in _LISU_DOT_FALLBACK_CHARS:
+                    if dot_ch in vis_txt:
+                        missing_syms_set.add(dot_ch)
+            if missing_syms_set:
                 fb_map = {
                     ch: fb
-                    for ch in missing_syms
+                    for ch in sorted(missing_syms_set)
                     if (fb := _pick_punctuation_fallback_font(ff_str, ch))
                 }
                 if fb_map:
@@ -1350,6 +1402,13 @@ def apply_region_updates_to_page(
 
         if patch.get("font_family") is not None:
             reg["font_family"] = str(patch["font_family"]).strip()
+            if reg["font_family"]:
+                reconcile_punctuation_fallback_spans(
+                    reg,
+                    _char_needs_punctuation_fallback,
+                    _pick_punctuation_fallback_font,
+                    _AUTO_PUNCT_FALLBACK_FONTS,
+                )
 
         if patch.get("bold") is not None:
             set_region_whole_bold(reg, bool(patch["bold"]))

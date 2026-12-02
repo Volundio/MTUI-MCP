@@ -452,11 +452,68 @@ def _estimate_empty_lobe_center(
     return round(cx, 1), round(cy, 1)
 
 
-def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict[str, Any]]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """Return `{region_index: (lobe_mask, real_unsplit_bubble_mask)}` for all white-bubble vertical regions on a page."""
+def _effective_region_stroke_width(reg: dict[str, Any], default_sw: float = 0.07) -> float:
+    """Return effective stroke width of a region (`0.0` when `disable_font_border` is True)."""
+    if bool(reg.get("disable_font_border", False)):
+        return 0.0
+    raw_sw = reg.get("stroke_width")
+    if raw_sw is None:
+        raw_sw = reg.get("default_stroke_width", default_sw)
+    try:
+        return float(default_sw if raw_sw is None else raw_sw)
+    except (TypeError, ValueError):
+        return default_sw
+
+
+def _page_frameless_stroke_cutoff(regs: list[dict[str, Any]]) -> float:
+    """Compute page-adaptive frameless stroke-width cutoff (`>=0.22`), preserving `default_stroke_width=0.20` bubbles while skipping `>=0.24/0.25` frameless text."""
+    baseline_sws = [
+        _effective_region_stroke_width(r)
+        for r in regs
+        if isinstance(r, dict)
+        and not bool(r.get("disable_font_border", False))
+        and _effective_region_stroke_width(r) <= 0.21
+    ]
+    page_median_sw = float(np.median(baseline_sws)) if baseline_sws else 0.07
+    if page_median_sw <= 0.15:
+        return float(max(0.22, min(page_median_sw, 0.20) + 0.07))
+    return float(max(0.22, min(page_median_sw, 0.20) + 0.03))
+
+
+def _should_abort_single_pass_shift(
+    lobe_m: np.ndarray,
+    real_m: np.ndarray,
+    cx: float,
+    cy: float,
+    nx: float,
+    ny: float,
+) -> bool:
+    """Return True (`0px` abort, NEVER clamp) if `(nx, ny)` exits `real_m` or exceeds lobe-scaled displacement bounds."""
+    h, w = real_m.shape
+    ix, iy = int(round(nx)), int(round(ny))
+    if not (0 <= ix < w and 0 <= iy < h) or real_m[iy, ix] == 0:
+        return True
+    ys_l, xs_l = np.nonzero(lobe_m > 0)
+    if xs_l.size == 0:
+        return True
+    lobe_bw = float(int(xs_l.max()) - int(xs_l.min()) + 1)
+    lobe_bh = float(int(ys_l.max()) - int(ys_l.min()) + 1)
+    if abs(nx - cx) > max(95.0, 0.52 * lobe_bw) or abs(ny - cy) > max(95.0, 0.52 * lobe_bh):
+        return True
+    return False
+
+
+def partition_page_white_bubbles(
+    inp_gray: np.ndarray,
+    regs: list[dict[str, Any]],
+    base_gray: Optional[np.ndarray] = None,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Return `{region_index: (lobe_mask, real_unsplit_bubble_mask)}` for all enclosed white-bubble vertical regions on a page."""
     h, w = inp_gray.shape
+    ref_gray = base_gray if (base_gray is not None and base_gray.shape == inp_gray.shape) else inp_gray
     sealed = cv2.dilate((inp_gray < 225).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1)
     _, cc_l, cc_s, _ = cv2.connectedComponentsWithStats((sealed == 0).astype(np.uint8), connectivity=4)
+    sw_frameless_cut = _page_frameless_stroke_cutoff(regs)
 
     cc_map: dict[int, list[int]] = {}
     rc_map: dict[int, tuple[float, float]] = {}
@@ -466,6 +523,8 @@ def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict[str, Any]
         if abs(float(r.get("angle", 0.0) or 0.0)) >= 3.0:
             continue
         if region_has_perspective_quad(r):
+            continue
+        if not bool(r.get("disable_font_border", False)) and _effective_region_stroke_width(r) >= sw_frameless_cut:
             continue
         cx, cy = float(r["center"][0]), float(r["center"][1])
         ix, iy = max(0, min(w - 1, int(round(cx)))), max(0, min(h - 1, int(round(cy))))
@@ -480,9 +539,17 @@ def partition_page_white_bubbles(inp_gray: np.ndarray, regs: list[dict[str, Any]
             rc_map[i] = (cx, cy)
             cc_map.setdefault(lbl, []).append(i)
 
+    near_dark = cv2.dilate((ref_gray < 195).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     lobe_by_ri: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for lbl, ridxs in cc_map.items():
         cm = (cc_l == lbl).astype(np.uint8)
+        bndry = (cv2.dilate(cm, np.ones((3, 3), np.uint8)) > 0) & (cm == 0)
+        bndry[:3, :] = False
+        bndry[-3:, :] = False
+        bndry[:, :3] = False
+        bndry[:, -3:] = False
+        if np.any(bndry) and float(np.mean(near_dark[bndry])) < 0.48:
+            continue
         if len(ridxs) == 1:
             lobe_by_ri[ridxs[0]] = (cm, cm)
         else:
@@ -734,13 +801,24 @@ def compute_chapter_optical_centers(
                 res_pt = _estimate_empty_lobe_center(lobe_m, r, hard_safe_mask=hard_safe)
             if res_pt is not None:
                 nx, ny = res_pt
-                if ri in effective_inks:
-                    effective_inks[ri] = _shift_binary_mask(
-                        effective_inks[ri],
-                        int(round(nx - cx)),
-                        int(round(ny - cy)),
+                if _should_abort_single_pass_shift(lobe_m, real_m, cx, cy, nx, ny):
+                    page_items.append(
+                        {
+                            "index": ri,
+                            "region_uid": r.get("region_uid"),
+                            "old_center": [cx, cy],
+                            "optical_center": [cx, cy],
+                            "aborted_shift_guard": True,
+                        }
                     )
-                page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
+                else:
+                    if ri in effective_inks:
+                        effective_inks[ri] = _shift_binary_mask(
+                            effective_inks[ri],
+                            int(round(nx - cx)),
+                            int(round(ny - cy)),
+                        )
+                    page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
         if page_items:
             report[p.source_path.name] = page_items
     return report
@@ -812,16 +890,27 @@ def run_closed_loop_bubble_centering(
                     res_pt = _estimate_empty_lobe_center(lobe_m, r, hard_safe_mask=hard_safe)
                 if res_pt is not None:
                     nx, ny = res_pt
-                    if ri in effective_inks:
-                        effective_inks[ri] = _shift_binary_mask(
-                            effective_inks[ri],
-                            int(round(nx - cx)),
-                            int(round(ny - cy)),
+                    if _should_abort_single_pass_shift(lobe_m, real_m, cx, cy, nx, ny):
+                        page_items.append(
+                            {
+                                "index": ri,
+                                "region_uid": r.get("region_uid"),
+                                "old_center": [cx, cy],
+                                "optical_center": [cx, cy],
+                                "aborted_shift_guard": True,
+                            }
                         )
-                    page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
-                    if abs(nx - cx) >= 0.9 or abs(ny - cy) >= 0.9:
-                        target_key = {"region_uid": str(r["region_uid"])} if r.get("region_uid") else {"region_index": ri}
-                        upds.append({**target_key, "center": [nx, ny]})
+                    else:
+                        if ri in effective_inks:
+                            effective_inks[ri] = _shift_binary_mask(
+                                effective_inks[ri],
+                                int(round(nx - cx)),
+                                int(round(ny - cy)),
+                            )
+                        page_items.append({"index": ri, "region_uid": r.get("region_uid"), "old_center": [cx, cy], "optical_center": [nx, ny]})
+                        if abs(nx - cx) >= 0.9 or abs(ny - cy) >= 0.9:
+                            target_key = {"region_uid": str(r["region_uid"])} if r.get("region_uid") else {"region_index": ri}
+                            upds.append({**target_key, "center": [nx, ny]})
             if page_items:
                 report[p.source_path.name] = page_items
             if upds:

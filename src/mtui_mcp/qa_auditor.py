@@ -130,11 +130,128 @@ def _boxes_iou(a: list[float], b: list[float]) -> float:
     return inter / min(area_a, area_b)
 
 
+def _effective_region_stroke_width(reg: dict[str, Any], default_sw: float = 0.07) -> float:
+    """Return effective stroke width of a region (`0.0` when `disable_font_border` is True)."""
+    if bool(reg.get("disable_font_border", False)):
+        return 0.0
+    raw_sw = reg.get("stroke_width")
+    if raw_sw is None:
+        raw_sw = reg.get("default_stroke_width", default_sw)
+    try:
+        return float(raw_sw or 0.0)
+    except (TypeError, ValueError):
+        return default_sw
+
+
+def _compute_page_frameless_sw_cut(regions: Sequence[dict[str, Any]]) -> float:
+    """Compute page-adaptive frameless stroke-width cutoff (`>=0.22`), preserving `default_stroke_width=0.20` bubbles while skipping `>=0.24` frameless text."""
+    baseline_sws = [
+        _effective_region_stroke_width(r)
+        for r in regions
+        if not bool(r.get("disable_font_border", False)) and _effective_region_stroke_width(r) <= 0.21
+    ]
+    page_median_sw = float(np.median(baseline_sws)) if baseline_sws else 0.07
+    if page_median_sw <= 0.15:
+        return float(max(0.22, min(page_median_sw, 0.20) + 0.07))
+    return float(max(0.22, min(page_median_sw, 0.20) + 0.03))
+
+
+def _is_frameless_stroked_region(reg: dict[str, Any], sw_frameless_cut: float) -> bool:
+    """True when region has active font border (`not disable_font_border`) with `stroke_width >= sw_frameless_cut`."""
+    if bool(reg.get("disable_font_border", False)):
+        return False
+    return _effective_region_stroke_width(reg) >= sw_frameless_cut
+
+
+def _segment_enclosed_white_bubbles(
+    base_gray: np.ndarray,
+    inp_gray: np.ndarray,
+    regions: Sequence[dict[str, Any]],
+) -> tuple[int, np.ndarray, np.ndarray, set[int], dict[int, list[tuple[int, float, float]]], list[tuple[float, float]], set[int]]:
+    """Segment enclosed bright white speech bubbles/boxes (`edges <= 2`, dark border `>= 28%`) and map region indices."""
+    h, w = inp_gray.shape[:2]
+    bright = (inp_gray >= 236).astype(np.uint8)
+    bright_clean = cv2.erode(bright, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(bright_clean, connectivity=4)
+
+    valid_enclosed_lbls: set[int] = set()
+    for lb_cand in range(1, n_cc):
+        x0, y0, bw0, bh0, area0 = cc_stats[lb_cand]
+        edges0 = int(x0 <= 2) + int(y0 <= 2) + int(x0 + bw0 >= w - 2) + int(y0 + bh0 >= h - 2)
+        if area0 > 0.35 * w * h or edges0 > 2 or bw0 < 24 or bh0 < 24:
+            continue
+        rx1, ry1 = max(0, x0 - 5), max(0, y0 - 5)
+        rx2, ry2 = min(w, x0 + bw0 + 5), min(h, y0 + bh0 + 5)
+        comp_m = cc_labels[ry1:ry2, rx1:rx2] == lb_cand
+        ring_m = (cv2.dilate(comp_m.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0) & (~comp_m)
+        if np.any(ring_m) and float(np.mean(base_gray[ry1:ry2, rx1:rx2][ring_m] < 175)) >= 0.28:
+            valid_enclosed_lbls.add(lb_cand)
+
+    bubble_to_regs: dict[int, list[tuple[int, float, float]]] = {}
+    reg_centers: list[tuple[float, float]] = []
+    for r_idx, reg in enumerate(regions):
+        cx_f, cy_f = region_center(reg)
+        reg_centers.append((cx_f, cy_f))
+        ix = max(0, min(w - 1, int(round(cx_f))))
+        iy = max(0, min(h - 1, int(round(cy_f))))
+        lb = int(cc_labels[iy, ix])
+        if lb == 0:
+            patch = cc_labels[max(0, iy - 4) : min(h, iy + 5), max(0, ix - 4) : min(w, ix + 5)]
+            nz = patch[patch > 0]
+            if nz.size > 0:
+                lb = int(np.bincount(nz).argmax())
+        if lb in valid_enclosed_lbls:
+            bubble_to_regs.setdefault(lb, []).append((r_idx, cx_f, cy_f))
+
+    in_bubble_set = {r_idx for r_list in bubble_to_regs.values() for r_idx, _, _ in r_list}
+    return n_cc, cc_labels, cc_stats, valid_enclosed_lbls, bubble_to_regs, reg_centers, in_bubble_set
+
+
+def _perp_chord_waist_ratio(
+    closed_comp: np.ndarray,
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+) -> tuple[float, float, float, float]:
+    """Measure 1D cross-sectional span perpendicular to chord `p1 -> p2` on `MORPH_CLOSE(sub_comp, ELLIPSE(19, 19))`."""
+    h, w = closed_comp.shape[:2]
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    length = math.hypot(dx, dy)
+    if length < 10.0:
+        return 1.0, 0.0, 0.0, 0.0
+    nx, ny = -dy / length, dx / length
+    max_s = max(h, w)
+
+    def _span_at(px: float, py: float) -> float:
+        total = 0.0
+        for sign in (-1.0, 1.0):
+            steps_in = 0
+            for s in range(1, max_s + 1):
+                ix = int(round(px + sign * s * nx))
+                iy = int(round(py + sign * s * ny))
+                if not (0 <= ix < w and 0 <= iy < h) or closed_comp[iy, ix] == 0:
+                    steps_in = s - 1
+                    break
+            else:
+                steps_in = max_s
+            total += steps_in
+        return total
+
+    w1 = _span_at(p1[0], p1[1])
+    w2 = _span_at(p2[0], p2[1])
+    mid_spans = [_span_at(p1[0] + t * dx, p1[1] + t * dy) for t in np.linspace(0.20, 0.80, 17)]
+    w_neck = min(mid_spans)
+    denom = max(1.0, min(w1, w2))
+    return w_neck / denom, w1, w2, w_neck
+
+
 def _detect_residual_ink_around_regions(
     base_rgb: np.ndarray,
     inpainted_rgb: np.ndarray,
     mask_u8: Optional[np.ndarray],
     regions: list[dict[str, Any]],
+    *,
+    in_bubble_set: Optional[set[int]] = None,
+    sw_frameless_cut: Optional[float] = None,
 ) -> list[dict[str, Any]]:
     """Detect un-erased dark raw ink (missed furigana, emphasis dots, leading/trailing `――` dashes) strictly floating
     inside bright speech bubbles / white boxes WITHOUT jumping across 2-4px black bubble borders onto hair/frames (`图5`).
@@ -145,8 +262,14 @@ def _detect_residual_ink_around_regions(
         return findings
     inpaint_gray = cv2.cvtColor(inpainted_rgb, cv2.COLOR_RGB2GRAY)
     mask_bin = (mask_u8 > 0) if (mask_u8 is not None and mask_u8.shape == (h, w)) else np.zeros((h, w), dtype=bool)
+    sw_cut = float(sw_frameless_cut) if sw_frameless_cut is not None else _compute_page_frameless_sw_cut(regions)
+    if in_bubble_set is None:
+        base_gray_loc = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
+        _, _, _, _, _, _, in_bubble_set = _segment_enclosed_white_bubbles(base_gray_loc, inpaint_gray, regions)
 
     for r_idx, reg in enumerate(regions):
+        if _is_frameless_stroked_region(reg, sw_cut):
+            continue
         x1, y1, x2, y2 = region_bbox_xyxy(reg)
         bw, bh = x2 - x1, y2 - y1
         if bw < 6 or bh < 6:
@@ -228,11 +351,21 @@ def _detect_residual_ink_around_regions(
             ux2 = max(r[2] for r in suspect_rects)
             uy2 = max(r[3] for r in suspect_rects)
             sev = "error" if (total_px >= 45 or max_comp_px >= 35) else "warning"
+            in_enc = bool(r_idx in in_bubble_set)
+            eff_sw = _effective_region_stroke_width(reg)
             findings.append(
                 {
                     "severity": sev,
                     "category": "inpaint_residual_ink",
                     "region_index": r_idx,
+                    "in_enclosed_bubble": in_enc,
+                    "metrics": {
+                        "in_enclosed_bubble": in_enc,
+                        "total_residual_px": int(total_px),
+                        "max_component_px": int(max_comp_px),
+                        "stroke_width": round(eff_sw, 3),
+                        "sw_frameless_cut": round(sw_cut, 3),
+                    },
                     "message": (
                         f"Region #{r_idx}: detected {len(suspect_rects)} un-erased raw ink component(s) "
                         f"({total_px}px total) floating inside the white bubble/box interior "
@@ -956,6 +1089,7 @@ def _detect_structural_and_border_cv_issues(
         else None
     )
     mask_bin = (mask_u8 > 0) if (mask_u8 is not None and mask_u8.shape == (h, w)) else np.zeros((h, w), dtype=bool)
+    sw_frameless_cut = _compute_page_frameless_sw_cut(regions)
 
     # Check 5: Color cover / title insert author credits
     hsv = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2HSV)
@@ -1208,6 +1342,13 @@ def _detect_structural_and_border_cv_issues(
                         "detected_family": eff_pred_fam,
                         "pred_conf": round(pred_conf, 4),
                         "top1_prob": round(top1_prob, 4),
+                        "is_false_songti": bool(is_false_songti),
+                        "metrics": {
+                            "pred_conf": round(float(pred_conf), 4),
+                            "top1_prob": round(float(top1_prob), 4),
+                            "is_false_songti": bool(is_false_songti),
+                            "neighbor_propagated": bool(has_prop),
+                        },
                         "recommended_font_family": rec_ff,
                         "recommended_bold": rec_bold,
                         "message": (
@@ -1959,6 +2100,8 @@ def _detect_structural_and_border_cv_issues(
                         miss_box = ibox_a if not has_cur_a else ibox_b
                         miss_reg = ireg_a if not has_cur_a else ireg_b
                         nearest_reg = min(r_list, key=lambda t: math.hypot(icxa - t[1], icya - t[2]))
+                        if _is_frameless_stroked_region(regions[nearest_reg[0]], sw_frameless_cut):
+                            continue
                         emitted_unfilled_for_lbl = True
                         findings.append(
                             {
@@ -1988,6 +2131,11 @@ def _detect_structural_and_border_cv_issues(
                 grouped = cv2.dilate(erased_ink.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
                 nk, k_lbl, k_stats, k_cents = cv2.connectedComponentsWithStats(grouped, connectivity=8)
                 if nk > 2:
+                    closed_comp = cv2.morphologyEx(
+                        (sub_comp > 0).astype(np.uint8),
+                        cv2.MORPH_CLOSE,
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)),
+                    )
                     for kid in range(1, nk):
                         kx, ky, kw, kh, _ = k_stats[kid]
                         raw_ink_px = int(np.sum(erased_ink & (k_lbl == kid)))
@@ -1997,6 +2145,8 @@ def _detect_structural_and_border_cv_issues(
                         wcy = sy1 + float(k_cents[kid][1])
                         nearest_d = min(math.hypot(wcx - rcx, wcy - rcy) for _, rcx, rcy in r_list)
                         nearest_reg = min(r_list, key=lambda t: math.hypot(wcx - t[1], wcy - t[2]))
+                        if _is_frameless_stroked_region(regions[nearest_reg[0]], sw_frameless_cut):
+                            continue
                         p_cluster = (wcx - sx1, wcy - sy1)
                         p_reg = (nearest_reg[1] - sx1, nearest_reg[2] - sy1)
                         rc = float(dist[max(0, min(dist.shape[0] - 1, int(round(p_cluster[1])))), max(0, min(dist.shape[1] - 1, int(round(p_cluster[0]))))])
@@ -2013,17 +2163,29 @@ def _detect_structural_and_border_cv_issues(
                         is_stepped_pair = abs(wcy - nearest_reg[2]) >= 58.0 and abs(wcx - nearest_reg[1]) >= 45.0
                         has_true_pinch = min_lobe_r >= 18.0 and neck < 0.80 * min_lobe_r
                         has_cusp_div = raw_ink_px >= 90 and pair_divided_by_bubble_cusps(sub_cusps, p_cluster, p_reg)
-                        if (nearest_d >= 75.0 and (has_true_pinch or (lobe_is_blank and is_stepped_pair and raw_ink_px >= 140))) or (
-                            nearest_d >= 52.0 and has_cusp_div
-                        ):
+                        base_trigger = (
+                            nearest_d >= 75.0 and (has_true_pinch or (lobe_is_blank and is_stepped_pair and raw_ink_px >= 140))
+                        ) or (nearest_d >= 52.0 and has_cusp_div)
+                        if not base_trigger:
+                            continue
+                        waist_ratio, _, _, _ = _perp_chord_waist_ratio(closed_comp, p_cluster, p_reg)
+                        if waist_ratio <= 0.90:
                             findings.append(
                                 {
                                     "severity": "error" if (lobe_is_blank or has_cusp_div) else "warning",
                                     "category": "unfilled_connected_lobe",
                                     "region_index": nearest_reg[0],
+                                    "metrics": {
+                                        "perp_waist_ratio": round(waist_ratio, 4),
+                                        "raw_ink_px": int(raw_ink_px),
+                                        "neck_radius": round(neck, 2),
+                                        "min_lobe_r": round(min_lobe_r, 2),
+                                        "cusp_divided": bool(has_cusp_div),
+                                    },
                                     "message": (
                                         f"Connected bubble chamber around ({wcx:.0f}, {wcy:.0f}) had {raw_ink_px}px of raw text erased "
-                                        f"(cusp_divided={has_cusp_div}, neck={neck:.1f}px vs min_r={min_lobe_r:.1f}px), but all text was merged into Region #{nearest_reg[0]} — split into 2 separate regions!"
+                                        f"(cusp_divided={has_cusp_div}, neck={neck:.1f}px vs min_r={min_lobe_r:.1f}px, waist_ratio={waist_ratio:.2f}), "
+                                        f"but all text was merged into Region #{nearest_reg[0]} — split into 2 separate regions!"
                                     ),
                                     "lobe_bbox_xyxy": [ux1, uy1, ux2, uy2],
                                 }
@@ -2211,6 +2373,33 @@ def _detect_structural_and_border_cv_issues(
                     tight_m = extract_tight_halo_glyph_mask(base_rgb, [ex_x1, ex_y1, ex_x2, ex_y2], halo_dilate_px=6)[
                         ex_y1:ex_y2, ex_x1:ex_x2
                     ] > 0
+                    tb_x1 = max(ex_x1, int(math.floor(x1)) - 6)
+                    tb_y1 = max(ex_y1, int(math.floor(y1)) - 6)
+                    tb_x2 = min(ex_x2, int(math.ceil(x2)) + 6)
+                    tb_y2 = min(ex_y2, int(math.ceil(y2)) + 6)
+                    used_unhaloed_fallback = False
+                    if tb_x2 > tb_x1 and tb_y2 > tb_y1:
+                        tight_in_tb = tight_m[tb_y1 - ex_y1 : tb_y2 - ex_y1, tb_x1 - ex_x1 : tb_x2 - ex_x1]
+                        if int(np.sum(tight_in_tb)) < 60:
+                            used_unhaloed_fallback = True
+                            sub_tb = base_gray[tb_y1:tb_y2, tb_x1:tb_x2]
+                            ring_x1 = max(0, int(math.floor(x1)) - 18)
+                            ring_y1 = max(0, int(math.floor(y1)) - 18)
+                            ring_x2 = min(w, int(math.ceil(x2)) + 18)
+                            ring_y2 = min(h, int(math.ceil(y2)) + 18)
+                            ring_patch = base_gray[ring_y1:ring_y2, ring_x1:ring_x2]
+                            ring_mask = np.ones(ring_patch.shape, dtype=bool)
+                            ring_mask[
+                                max(0, int(math.floor(y1)) - ring_y1) : max(0, int(math.ceil(y2)) - ring_y1),
+                                max(0, int(math.floor(x1)) - ring_x1) : max(0, int(math.ceil(x2)) - ring_x1),
+                            ] = False
+                            bg_med_tb = float(np.median(ring_patch[ring_mask])) if np.any(ring_mask) else float(np.median(sub_tb))
+                            stroke_core = (np.abs(sub_tb.astype(np.float32) - bg_med_tb) >= 42.0).astype(np.uint8)
+                            fb_tight = np.zeros(ex_m.shape, dtype=np.uint8)
+                            fb_tight[tb_y1 - ex_y1 : tb_y2 - ex_y1, tb_x1 - ex_x1 : tb_x2 - ex_x1] = stroke_core
+                            tight_m = (
+                                cv2.dilate(fb_tight, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 0
+                            )
                     over_m = ex_m & (~tight_m)
                     over_px = int(np.sum(over_m))
                     if over_px >= 1200:
@@ -2228,12 +2417,37 @@ def _detect_structural_and_border_cv_issues(
                         )
                         wiped_edge_px = int(np.sum(wiped_detail))
                         if wiped_edge_px >= 200:
-                            findings.append(
-                                {
+                            if used_unhaloed_fallback:
+                                finding_entry: dict[str, Any] = {
                                     "severity": "error",
                                     "category": "frameless_overmasked_artwork",
                                     "region_index": int(r_idx),
+                                    "unhaloed_fallback": True,
+                                    "suggested_keep_bbox_xyxy": [tb_x1, tb_y1, tb_x2, tb_y2],
+                                    "metrics": {
+                                        "overmasked_px": int(over_px),
+                                        "wiped_edge_px": int(wiped_edge_px),
+                                        "unhaloed_fallback": True,
+                                    },
+                                    "message": (
+                                        f"Un-haloed frameless Region #{r_idx} ({visible_text_of_region(reg)!r}) over-masked {over_px}px outside glyph strokes "
+                                        f"and damaged {wiped_edge_px}px of surrounding raw artwork in [{ex_x1}, {ex_y1}, {ex_x2}, {ex_y2}]! "
+                                        f"Because these raw glyphs have no white halo, do NOT use `tight_halo_rects`; instead trim excess background mask via "
+                                        f"`mtui_edit_mask_and_inpaint(erase_rects=[...], inpaint_method='neural')` while preserving tight stroke coverage inside [{tb_x1}, {tb_y1}, {tb_x2}, {tb_y2}]!"
+                                    ),
+                                }
+                            else:
+                                finding_entry = {
+                                    "severity": "error",
+                                    "category": "frameless_overmasked_artwork",
+                                    "region_index": int(r_idx),
+                                    "unhaloed_fallback": False,
                                     "suggested_tight_halo_rect_xyxy": [ex_x1, ex_y1, ex_x2, ex_y2],
+                                    "metrics": {
+                                        "overmasked_px": int(over_px),
+                                        "wiped_edge_px": int(wiped_edge_px),
+                                        "unhaloed_fallback": False,
+                                    },
                                     "message": (
                                         f"Frameless Region #{r_idx} ({visible_text_of_region(reg)!r}) over-masked {over_px}px outside glyph strokes "
                                         f"and damaged {wiped_edge_px}px of surrounding raw artwork (linework, screentones, clothing, props, speed lines, or character details) in "
@@ -2241,7 +2455,7 @@ def _detect_structural_and_border_cv_issues(
                                         "to shrink the mask strictly to glyph+halo and minimize impact on the raw artwork!"
                                     ),
                                 }
-                            )
+                            findings.append(finding_entry)
                 # Check 7c: Un-erased stroked raw glyphs/furigana left behind around a frameless region on non-white artwork
                 fx1, fy1 = max(0, int(x1) - 26), max(0, int(y1) - 26)
                 fx2, fy2 = min(w, int(x2) + 26), min(h, int(y2) + 26)
@@ -3275,17 +3489,31 @@ def run_qa_audit(
     }
 
 
+def _issue_metric(entry: dict[str, Any], key: str, default: Any = None) -> Any:
+    """Read a metric/detail attribute from top-level issue dict or nested `metrics` / `details` sub-dicts."""
+    if key in entry and entry[key] is not None:
+        return entry[key]
+    for sub_k in ("metrics", "details"):
+        sub = entry.get(sub_k)
+        if isinstance(sub, dict) and key in sub and sub[key] is not None:
+            return sub[key]
+    return default
+
+
 def diff_qa_audits(
     before_report: dict[str, Any],
     after_report: dict[str, Any],
     *,
     pages: Optional[set[str]] = None,
-    high_conf_ym_threshold: float = 0.85,
+    high_conf_ym_threshold: float = 0.90,
 ) -> dict[str, Any]:
     """Compare two `run_qa_audit` reports to enforce a zero-regression closed-loop gate after Gate B mutations.
 
-    Blocks any newly introduced `error` (especially newly introduced high-confidence `yuzumarker_font_mismatch`
-    or `vertical_alignment_mismatch` regressions caused by visual verifier edits).
+    Blocks newly introduced `error`s while respecting `SKILL.md` visual-proofreading overrides:
+    - `yuzumarker_font_mismatch` blocks ONLY when `pred_conf >= high_conf_ym_threshold` (`0.90`, `[LOCKED>=0.90]`)
+      OR `is_false_songti` is `True`; `<0.90` non-false-Songti overrides are recorded in `newly_introduced_unlocked_ym_overrides`.
+    - `inpaint_residual_ink` with `in_enclosed_bubble == False` (open-background Gate B artwork restoration)
+      is recorded in `newly_introduced_open_bg_residual_ink_overrides` without blocking.
     """
 
     def _index_errors(report: dict[str, Any]) -> dict[tuple[str, Any, str], dict[str, Any]]:
@@ -3310,13 +3538,35 @@ def diff_qa_audits(
     def _key_sort(k: tuple[str, Any, str]) -> tuple[str, int, str]:
         return (k[0], -1 if k[1] is None else int(k[1]), k[2])
 
-    new_errors = [after_errs[k] for k in sorted(after_errs.keys(), key=_key_sort) if k not in before_errs]
+    raw_new_errors = [after_errs[k] for k in sorted(after_errs.keys(), key=_key_sort) if k not in before_errs]
     resolved_errors = [before_errs[k] for k in sorted(before_errs.keys(), key=_key_sort) if k not in after_errs]
+
+    new_errors: list[dict[str, Any]] = []
+    unlocked_ym_overrides: list[dict[str, Any]] = []
+    open_bg_residual_overrides: list[dict[str, Any]] = []
+    for e in raw_new_errors:
+        cat = str(e.get("category") or "")
+        if cat == "yuzumarker_font_mismatch":
+            p_conf = float(_issue_metric(e, "pred_conf", 0.0) or 0.0)
+            false_songti = bool(_issue_metric(e, "is_false_songti", False))
+            if p_conf >= high_conf_ym_threshold or false_songti:
+                new_errors.append(e)
+            else:
+                unlocked_ym_overrides.append(e)
+        elif cat == "inpaint_residual_ink" and _issue_metric(e, "in_enclosed_bubble", True) is False:
+            open_bg_residual_overrides.append(e)
+        else:
+            new_errors.append(e)
+
+    non_blocking_overrides = unlocked_ym_overrides + open_bg_residual_overrides
     new_high_conf_ym = [
         e
         for e in new_errors
         if e.get("category") == "yuzumarker_font_mismatch"
-        and float(e.get("pred_conf") or 0.0) >= high_conf_ym_threshold
+        and (
+            float(_issue_metric(e, "pred_conf", 0.0) or 0.0) >= high_conf_ym_threshold
+            or bool(_issue_metric(e, "is_false_songti", False))
+        )
     ]
 
     return {
@@ -3325,7 +3575,11 @@ def diff_qa_audits(
         "resolved_error_count": len(resolved_errors),
         "newly_introduced_error_count": len(new_errors),
         "newly_introduced_high_conf_yuzumarker_count": len(new_high_conf_ym),
+        "non_blocking_override_count": len(non_blocking_overrides),
         "passed": len(new_errors) == 0,
         "newly_introduced_errors": new_errors,
         "newly_introduced_high_conf_yuzumarker_errors": new_high_conf_ym,
+        "non_blocking_overrides": non_blocking_overrides,
+        "newly_introduced_unlocked_ym_overrides": unlocked_ym_overrides,
+        "newly_introduced_open_bg_residual_ink_overrides": open_bg_residual_overrides,
     }

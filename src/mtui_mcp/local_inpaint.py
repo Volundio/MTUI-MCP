@@ -138,14 +138,21 @@ def pair_divided_by_bubble_cusps(
         x_lo, x_hi = min(ax, bx) + 8.0, max(ax, bx) - 8.0
         top_c = [c for c in cusps if x_lo <= c[0] <= x_hi and c[3] >= 0.35 and c[4] >= 11.0]
         bot_c = [c for c in cusps if x_lo <= c[0] <= x_hi and c[3] <= -0.35 and c[4] >= 11.0]
-        if (top_c and bot_c) or any(c[4] >= 20.0 for c in top_c + bot_c):
+        if (top_c and bot_c) or ((dy < 45.0 or dx >= dy) and any(c[4] >= 20.0 for c in top_c + bot_c)):
             return True
-    if dy >= 45.0 and dx < 45.0:
+    if dy >= 45.0:
         y_lo, y_hi = min(ay, by) + 8.0, max(ay, by) - 8.0
         left_c = [c for c in cusps if y_lo <= c[1] <= y_hi and c[2] >= 0.35 and c[4] >= 11.0]
         right_c = [c for c in cusps if y_lo <= c[1] <= y_hi and c[2] <= -0.35 and c[4] >= 11.0]
-        if (left_c and right_c) or any(c[4] >= 20.0 for c in left_c + right_c):
-            return True
+        if dx < 45.0:
+            if (left_c and right_c) or any(c[4] >= 20.0 for c in left_c + right_c):
+                return True
+        elif left_c and right_c:
+            all_x = [c[0] for c in cusps]
+            span_x = max(max(all_x) - min(all_x), dx + 40.0)
+            pinch_gaps = [rc[0] - lc[0] for lc in left_c for rc in right_c if rc[0] > lc[0]]
+            if pinch_gaps and min(pinch_gaps) < 0.78 * span_x:
+                return True
     return False
 
 
@@ -174,9 +181,9 @@ def extract_tight_halo_glyph_mask(
     k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
     candidates: list[tuple[np.ndarray, np.ndarray]] = []
-    for core_bin, halo_bin, grow_halo_cond in (
-        ((gray <= 85).astype(np.uint8), (gray >= 232).astype(np.uint8), gray >= 215),
-        ((gray >= 238).astype(np.uint8), (gray <= 65).astype(np.uint8), gray <= 85),
+    for core_is_dark, core_bin, halo_bin, grow_halo_cond in (
+        (True, (gray <= 85).astype(np.uint8), (gray >= 232).astype(np.uint8), gray >= 215),
+        (False, (gray >= 238).astype(np.uint8), (gray <= 65).astype(np.uint8), gray <= 85),
     ):
         n_c, c_lbl, c_stats, _ = cv2.connectedComponentsWithStats(core_bin, connectivity=8)
         valid_core = np.zeros_like(core_bin)
@@ -193,7 +200,7 @@ def extract_tight_halo_glyph_mask(
             sub_c = comp[ry0:ry1_c, rx0:rx1_c].astype(np.uint8)
             ring = (cv2.dilate(sub_c, k_ring) > 0) & (core_bin[ry0:ry1_c, rx0:rx1_c] == 0)
             if np.any(ring) and float(np.mean(halo_bin[ry0:ry1_c, rx0:rx1_c][ring] > 0)) >= 0.62:
-                # Guard against wide-open shocked anime pupils (`small dark dot floating inside wide white sclera enclosed by dark eyelid`)!
+                # Guard against wide-open shocked anime pupils (Pass 1) & anime eye catchlights `眼神高光` (Pass 2)!
                 if area < 550 and 0.65 <= (cw0 / max(1.0, float(ch0))) <= 1.55:
                     ex0, ey0 = max(0, cx0 - 36), max(0, cy0 - 24)
                     ex1_s, ey1_s = min(pw, cx0 + cw0 + 36), min(ph, cy0 + ch0 + 24)
@@ -202,13 +209,31 @@ def extract_tight_halo_glyph_mask(
                     touch_sc = np.unique(sc_lbl[(cv2.dilate(comp[ey0:ey1_s, ex0:ex1_s].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (sc_lbl > 0)])
                     if touch_sc.size > 0:
                         sid = int(touch_sc[0])
+                        sc_x = int(sc_stats[sid, cv2.CC_STAT_LEFT])
+                        sc_y = int(sc_stats[sid, cv2.CC_STAT_TOP])
                         sc_w = int(sc_stats[sid, cv2.CC_STAT_WIDTH])
+                        sc_h = int(sc_stats[sid, cv2.CC_STAT_HEIGHT])
+                        sc_area = int(sc_stats[sid, cv2.CC_STAT_AREA])
+                        wh_s, ww_s = sclera_sub.shape
                         sc_comp = (sc_lbl == sid).astype(np.uint8)
                         sc_outer = (cv2.dilate(sc_comp, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0) & (sc_comp == 0)
-                        # Exclude core_bin interior (`the pupil itself`) from outer eyelid check
+                        # Exclude core_bin interior (`the pupil/catchlight itself`) from outer eyelid/iris check
                         sc_outer_eyelid = sc_outer & (~comp[ey0:ey1_s, ex0:ex1_s])
-                        if sc_w >= cw0 * 2.2 and np.any(sc_outer_eyelid) and float(np.mean(core_bin[ey0:ey1_s, ex0:ex1_s][sc_outer_eyelid] > 0)) >= 0.50:
-                            continue
+                        if core_is_dark:
+                            if sc_w >= cw0 * 2.2 and np.any(sc_outer_eyelid) and float(np.mean(core_bin[ey0:ey1_s, ex0:ex1_s][sc_outer_eyelid] > 0)) >= 0.50:
+                                continue
+                        else:
+                            sc_win_edges = int(sc_x <= 0) + int(sc_y <= 0) + int(sc_x + sc_w >= ww_s) + int(sc_y + sc_h >= wh_s)
+                            if (
+                                sc_win_edges <= 2
+                                and sc_area <= 0.55 * wh_s * ww_s
+                                and sc_w >= cw0 * 2.2
+                                and sc_h >= ch0 * 2.0
+                                and area <= 0.22 * sc_area
+                                and np.any(sc_outer_eyelid)
+                                and float(np.mean(gray[ey0:ey1_s, ex0:ex1_s][sc_outer_eyelid] > 105)) >= 0.60
+                            ):
+                                continue
                 valid_core[comp] = 1
         candidates.append((valid_core, grow_halo_cond))
 
