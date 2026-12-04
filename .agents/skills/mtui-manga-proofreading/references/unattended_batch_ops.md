@@ -36,7 +36,7 @@
 | 区域修图不达标（接缝、残墨、糊斑） | 依次尝试不同方法：收紧 `tight_halo_rects` → 拆成多个小区域 → 换 `neural_inpainter` → 用 `mtui_manage_paste_overlays` 从相邻干净区域仿制修补 → 调整译文位置和白描边来遮瑕。选最好的一版 |
 | 版面怎么调都不理想（溢出、断句别扭） | 依次尝试：重新断句 → 微调虚词 → 调字号、行距、字距 → 在不改原意的前提下换一种更短的说法 |
 | 回归锁出现新增 error | 先分析是哪次修改引入的，针对性修复；修不好就 `mtui_snapshots(target_path="<PAGE>", action="restore", label="pre_gate_b")` 回退这一页，再用另一种方式重做这次修改 |
-| 有歧义、需要判断的翻译 | 结合画面和上下文，选最贴切的译法**直接写入**；在 `DECISIONS` 里记下原文、所选译文、备选译文和理由 |
+| 有歧义的翻译或跨气泡语序重组 | 结合画面、原图分格与气泡容量自行权衡，选最自然的译法**直接写入**；在 `DECISIONS` 里记下原文、所选译文、备选译文和理由 |
 | 疑似漏检的文字（审计没报，但原图里有） | 直接用 `mtui_add_region` 补框，翻译并嵌字 |
 | 磁盘 / 路径 / 权限错误 | 先尝试修正路径或改用可写位置；确实无法读写这一话时才跳过，处理下一话 |
 
@@ -97,10 +97,11 @@ modified_pages: [3, 7, 13, 21]
 - 逐框处理，零跳框；Gate B 阶段运行
   aac verify-crops --chapter-dir "<CHAPTER>" --out-dir "<QA>/verify_crops/shard_<A>_<B>" --page-start <A> --page-end <B>
   然后逐张 read_file 看完全部 sheet，一张不跳。
+- **结合原图分格连读权衡与去直译腔（Stage 2~3）**：纯坐标台账不感知分格线，判读句意须结合原图分格（同分格内气泡优先闭环成句，非特殊情况下禁止越过分格线强挂气泡）。按 `mistranslation_checklist.md §二.5 & §二.7` 先消化整句再按框断列（禁按日文原列硬套或滥用 `为了…而去` 直译腔），并结合画面与气泡大小自行权衡是否需调整同页跨气泡语序（严守 1泡/1室1框不留空、原框无省略号禁补 `︙`、专名/数字尽量留原框、**严禁跨 `<A>~<B>` 分片页界改框**；实质性跨框调整记入 `decisions`）。
 - Gate B 阶段若发现某单页需要修改，**先对该单页执行一次按需存档** `mtui_snapshots(target_path="<PAGE>", action="create", label="pre_gate_b")` 再动刀（严禁对没改动的页批量建快照浪费磁盘）。
 - 发现问题就自己判断最优方案并直接修复、验证，按 unattended_batch_ops.md 第 2 节处理；不要停下来提问，也不要只记录不处理。
 - 需要修改术语表时不要直接改，写进回报里交给主控。
-- **按页批量编辑与局部自检**：同一页多次调用 `mtui_update_regions` / `mtui_edit_mask_and_inpaint` / `mtui_delete_regions` / `mtui_merge_regions` 时，中间步骤一律传 `re_render=False`，整页（或 `<A>~<B>` 页段）改完后再调 1 次 `mtui_render_pages`（支持单页或 `page_start=<A>, page_end=<B>`）和 1 次单页/子集 `mtui_qa_audit(target_path="<CHAPTER>", page_start=<A>, page_end=<B>)`。**严禁在分片内跑全章 `mtui_qa_audit("<CHAPTER>")` 或全局 `center-bubbles`。**
+- **按页批量编辑与局部自检**：同一页多次调用 `mtui_update_regions` / `mtui_edit_mask_and_inpaint` / `mtui_delete_regions` / `mtui_merge_regions` 时，中间步骤一律传 `re_render=False`，整页（或 `<A>~<B>` 页段）改完后再调 1 次 `mtui_render_pages`（支持单页或 `page_start=<A>, page_end=<B>`；单框重居中前也须确保最新译文已渲染落盘）和 1 次单页/子集 `mtui_qa_audit(target_path="<CHAPTER>", page_start=<A>, page_end=<B>)`。**严禁在分片内跑全章 `mtui_qa_audit("<CHAPTER>")` 或全局 `center-bubbles`。**
 - **PowerShell 命令行防转义陷阱**：在 `pwsh` 中**禁止**手写多行或含嵌套引号/`$`/`\n`/`[BR]` 的 `python -c "..."` 单行命令；查改数据优先用 MCP 工具与 `aac` 子命令（`--page-start <A> --page-end <B>` / `--pages`），确需自定义脚本时先写入 `scratch/*.py` 文件再用 `.venv\Scripts\python.exe` 运行。
 回报内容（JSON）：{"pages":[A,B], "modified_pages":[...], "sheets_reviewed":n, "sheets_total":n,
 "auto_fixed":[...], "decisions":[...], "glossary_proposals":[...], "unresolved":[...]}

@@ -45,7 +45,7 @@ description: >-
 |---|---|---|
 | 1 | **以原图为唯一准绳**：不盲信 OCR `source_text`，不按“同一角色/同一分镜”去猜字体 | 大多数离谱错译来自 OCR 误读；日漫同一角色连续两个气泡也可能换字体 |
 | 2 | **`P001 → P_end` 零跳页、零跳框**：字体扫描、译文核对、视觉自检都要覆盖全部区域 | 抽检会漏掉短框、框外字和粗体 |
-| 3 | **连体多室泡（有内凹尖角/缩颈/内刺）1 室 1 框，禁止合并**，跨室断句对齐原文语法分界，相邻气室字块不重叠 | 合并会让译文横跨缩颈，破坏版面 |
+| 3 | **连体多室泡（有内凹尖角/缩颈/内刺）1 室 1 框，禁止合并、禁止留空框**；跨室断句符合中文自然语法与气口分界（禁塞悬垂虚词或伪造省略号），相邻气室字块不重叠 | 合并会让译文横跨缩颈，破坏版面 |
 | 4 | **竖排气泡 `alignment` 保持 `"left"`（每列齐顶）或 `"auto"`**；整体居中只靠 `center-bubbles` 调 `center` | `"center"` 会让短列上下居中，列首错位 |
 | 5 | **YuzuMarker `pred_conf ≥ 0.90` 的字体判断已锁定**：要推翻，必须先用 `mtui_inspect_region_visual` 看单框高清原图并找到证据 | 凭缩略图推翻高置信结果，是过去最常见的倒退原因 |
 | 6 | **本身已经很粗的字库一律 `bold=False`**；原图是粗体时绝不能留在细字重 | 叠假粗会糊成一团，漏掉粗体则丢失语气 |
@@ -79,8 +79,8 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
 
 ### Stage 2 · 对照原图逐框核对译文
 - 逐张查看 `<QA>/audit/suspect_ocr_raw_crops/`，修正 OCR 误读导致的错译和碎框（**合并碎框必须看原图重译整句，不能拼接旧译文**）。
-- 按 `P001 → P_end` 结合分镜画面，逐框核对主宾指代、否定与反讽、多义词、术语一致性、语序和腔调。完整清单见 [mistranslation_checklist.md](references/mistranslation_checklist.md)。
-- 术语统一用 `mtui_manage_glossary`，通读用 `mtui_chapter_script(reading_order="rtl")`。
+- 按 `P001 → P_end` 结合原图分格与分镜画面，核对主宾指代、否定与反讽、多义词、术语一致性、中文自然语序与跨气泡语句权衡（先消化完整句意再按框断列，禁按日文原列硬套或滥用直译腔；同分格内气泡优先闭环成句，非特殊情况下禁止越过分格线强挂气泡）。完整清单见 [mistranslation_checklist.md](references/mistranslation_checklist.md)。
+- 术语统一用 `mtui_manage_glossary`；通读可辅助用 `mtui_chapter_script(reading_order="rtl")`（纯坐标台账不感知分格线，判读句意须结合原图分格）。
 
 ### Stage 3 · 修图、版面与字体写入
 - **字体与字重**：按 [style_and_pitfalls.md §1](references/style_and_pitfalls.md) 的映射表，根据 YuzuMarker 结果和原图笔画来定。置信度分级：
@@ -93,10 +93,10 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
 - **按页批量编辑降噪（减少重复渲染与队列排队）**：同一页需要改多个框或多次修图时，中间步骤一律传 `re_render=False`（如 `mtui_update_regions(..., re_render=False)`、`mtui_edit_mask_and_inpaint(..., re_render=False)`、`mtui_delete_regions(..., re_render=False)`、`mtui_merge_regions(..., re_render=False)`），等该页（或本分片页段）全部改完后再统一执行一次 `mtui_render_pages` 与单页/页段子集 `mtui_qa_audit`。
 
 ### Stage 4 · 中文母语通读
-整话再通读一遍，重点检查跨页术语、人物声线、相邻气泡有没有复读或抢译。
+结合原图分格将整话通读一遍，重点检查跨页/跨分片衔接、跨气泡语句自然度、残留日式直译腔、跨页术语、人物声线，以及相邻气泡有没有复读或抢译（若本阶段用 `re_render=False` 改了译文，进 Stage 5 前须先 `mtui_render_pages`）。
 
 ### Stage 5 · 重渲染与光学居中
-优先调用 MCP 工具（在同一个常驻 worker 内完成 2 轮光学居中与 Qt6 离屏重渲染，不启动第二个 GPU 进程）：
+优先调用 MCP 工具（在同一个常驻 worker 内完成 2 轮光学居中与 Qt6 离屏重渲染，不启动第二个 GPU 进程；凡此前传过 `re_render=False` 改字未重出图的页，须先 `mtui_render_pages` 刷新成图再跑居中）：
 - MCP（首选）：`mtui_center_bubbles(target_path="<CHAPTER>", passes=2)`（或 `mtui_render_pages(target_path="<CHAPTER>", center_bubbles=True)`）
 - CLI（兜底）：`aac center-bubbles --chapter-dir "<CHAPTER>" --apply-mcp`
 
@@ -113,7 +113,7 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
    3. 字号占空比：常规对白占气室内高 62%~75%；1~3 字的短吼放大到 55%~65%；
    4. 断句：没有破词、行首没有粘附助词、没有孤字尾列、没有单列突刺、没有中间凹坑、字块不重叠；
    5. 竖排齐顶：卡片顶栏 `align=left`，没有 `[!=left!]` 标记。
-4. **零倒退回归锁**：记录 Gate B 期间**所有**改过的页面 `modified_pages`（只改了字体、字重或对齐的页也算），对改动页执行 `mtui_center_bubbles(target_path="<PAGE>")` 重新居中后执行：
+4. **零倒退回归锁**：记录 Gate B 期间**所有**改过的页面 `modified_pages`（只改了字体、字重或对齐的页也算），对改动页先确保最新译文已渲染落盘（若传过 `re_render=False` 先调 `mtui_render_pages`），再执行 `mtui_center_bubbles(target_path="<PAGE>")` 重新居中后执行：
    - `mtui_qa_audit(target_path="<CHAPTER>", save_json_path="<QA>/qa_after.json", diff_against_json="<QA>/qa_before.json", summary_only=True)`，要求 `regression_diff.newly_introduced_error_count == 0`；
    - 对 `modified_pages` 再跑一次 `verify-crops --pages <modified_pages> --cards-per-sheet 2`，并逐张复核。
    - 如果出现倒退：先分析是哪次修改引入的，针对性修复；修不好就用 `mtui_snapshots(target_path="<PAGE>", action="restore", label="pre_gate_b")` 回退这一页，再用另一种方式重做这次修改，直到通过。
