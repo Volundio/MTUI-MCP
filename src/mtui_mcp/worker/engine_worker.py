@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -703,7 +704,8 @@ class EngineRuntime:
                     )
                     for it, q_res in zip(items_to_process, ocr_out):
                         it["text"] = str(getattr(q_res, "text", "") or "")
-                        it["prob"] = float(getattr(q_res, "prob", 1.0) or 1.0)
+                        raw_prob = getattr(q_res, "prob", None)
+                        it["prob"] = 1.0 if raw_prob is None else float(raw_prob)
 
                 if run_translate:
                     trans_svc = get_translation_service()
@@ -723,13 +725,43 @@ class EngineRuntime:
                                 else:
                                     raise ValueError(f"Unsupported translator: {translator_name!r}")
                     texts_in = [it["text"] for it in items_to_process]
+                    br_split_re = re.compile(r"(?:\[BR\]|<br\s*/?>|【BR】|\r\n|\r|\n)", re.IGNORECASE)
+                    aligned_regions: list[dict[str, Any]] = []
+                    for it in items_to_process:
+                        r_idx = it["region_index"]
+                        if r_idx is not None and 0 <= r_idx < len(regions_list):
+                            reg_copy = copy.deepcopy(regions_list[r_idx])
+                            if len(reg_copy.get("lines") or []) <= 1 and reg_copy.get("estimated_line_count") is None:
+                                for cand_txt in (
+                                    reg_copy.get("translation"),
+                                    reg_copy.get("translation_raw"),
+                                    it.get("text"),
+                                ):
+                                    if isinstance(cand_txt, str) and cand_txt.strip():
+                                        segs = [s for s in br_split_re.split(cand_txt) if s.strip()]
+                                        if len(segs) >= 2:
+                                            reg_copy["estimated_line_count"] = len(segs)
+                                            break
+                            aligned_regions.append(reg_copy)
+                        else:
+                            pts_list = (
+                                it["pts"].tolist()
+                                if hasattr(it["pts"], "tolist")
+                                else [list(pt) for pt in it["pts"]]
+                            )
+                            aligned_regions.append(
+                                {
+                                    "lines": [pts_list],
+                                    "texts": [str(it.get("text", ""))],
+                                }
+                            )
                     tr_results = loop.run_until_complete(
                         trans_svc.translate_text_batch(
                             texts_in,
                             translator=tr_enum,
                             target_lang=target_lang,
                             image=pil_img,
-                            regions=regions_list or None,
+                            regions=aligned_regions or None,
                         )
                     )
                     for it, tr_item in zip(items_to_process, tr_results):
@@ -747,24 +779,29 @@ class EngineRuntime:
             out_records: list[dict[str, Any]] = []
             changed_json = False
             for it in items_to_process:
+                it_prob = it.get("prob")
                 rec = {
                     "region_index": it["region_index"],
                     "source_text": it.get("text", ""),
-                    "ocr_prob": round(float(it.get("prob", 1.0)), 3),
+                    "ocr_prob": round(1.0 if it_prob is None else float(it_prob), 3),
                     "translation": it.get("translation"),
                 }
                 out_records.append(rec)
                 if commit and raw_json is not None and it["region_index"] is not None:
                     reg = regions_list[it["region_index"]]
+                    reg_mutated = False
                     if run_ocr and it.get("text"):
                         reg["text"] = it["text"]
                         reg["texts"] = [it["text"]]
+                        reg_mutated = True
                     if run_translate and it.get("translation") is not None:
                         br_t = str(it["translation"]).replace("\n", "[BR]")
                         reg["translation"] = br_t
                         reg["translation_raw"] = br_t
                         reg.pop("translation_rich", None)
-                    changed_json = True
+                        reg_mutated = True
+                    if reg_mutated:
+                        changed_json = True
 
             if commit and changed_json and json_path:
                 fd, tmp = tempfile.mkstemp(

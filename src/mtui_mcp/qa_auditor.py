@@ -2763,7 +2763,8 @@ def _audit_single_page_with_meta(
         src_txt = str(reg.get("text", "") or "").strip()
         vis_txt = visible_text_of_region(reg).strip()
         target_lang = str(reg.get("target_lang") or default_target_lang).upper()
-        prob = float(reg.get("prob", 1.0) or 1.0)
+        raw_prob = reg.get("prob")
+        prob = 1.0 if raw_prob is None or raw_prob == "" else float(raw_prob)
         fs = int(round(float(reg.get("font_size") or 16)))
         bbox = region_bbox_xyxy(reg)
         bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]

@@ -1136,13 +1136,15 @@ def format_region_summary(idx: int, region: dict[str, Any]) -> dict[str, Any]:
     dir_short = {"horizontal": "h", "vertical": "v", "hr": "h", "vr": "v"}.get(dir_raw, dir_raw)
     vis_text = visible_text_of_region(region)
     rich = region.get("translation_rich")
+    raw_prob = region.get("prob")
+    prob_val = 1.0 if raw_prob is None or raw_prob == "" else float(raw_prob)
 
     return {
         "index": idx,
         "region_uid": str(region.get("region_uid") or ""),
         "source_text": str(region.get("text", "") or ""),
         "source_lines": list(region.get("texts") or []),
-        "ocr_prob": round(float(region.get("prob", 1.0) or 1.0), 3),
+        "ocr_prob": round(prob_val, 3),
         "translation": vis_text,
         "line_count": vis_text.count("\n") + 1 if vis_text else 0,
         "has_rich_text": is_rich_text_document(rich),

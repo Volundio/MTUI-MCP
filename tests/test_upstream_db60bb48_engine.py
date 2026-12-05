@@ -573,6 +573,8 @@ def test_ocr_translate_rotated_bbox_editor_ocr_runtime_config_and_release_vram(
         device: str,
         verbose: bool = False,
         runtime_config: Any = None,
+        bubble_mask: Any = None,
+        cancel_check: Any = None,
     ) -> list[Any]:
         ocr_calls.append(
             {

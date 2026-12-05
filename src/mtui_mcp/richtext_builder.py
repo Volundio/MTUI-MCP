@@ -992,18 +992,25 @@ def apply_project_richtext_rules(
         with open(rules_yaml_path, "r", encoding="utf-8") as f:
             rules_data = yaml.safe_load(f) or {}
 
-    direction = str(region.get("direction") or "auto").lower()
+    direction = str(region.get("direction") or "auto").strip().lower()
     is_vert = direction in ("v", "vertical", "vr")
     if direction == "auto":
-        # Infer from region polygon aspect ratio just like TextBlock
         lines = region.get("lines") or []
-        pts = [pt for poly in lines for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
-        if pts:
-            xs = [float(p[0]) for p in pts]
-            ys = [float(p[1]) for p in pts]
-            w = max(xs) - min(xs)
-            h = max(ys) - min(ys)
-            is_vert = h > w * 1.15
+        vis_txt = visible_text_of_region(region)
+        align_val = str(region.get("alignment") or "").strip().lower()
+        has_multi_lines = len([ln for ln in vis_txt.split("\n") if ln.strip()]) >= 2
+        has_vert_punct = any(ch in vis_txt for ch in "│︱┃║︲︙︰︵︶︻︼︽︾︿﹀︹︺﹁﹂﹃﹄︴")
+        if len(lines) == 1 and ((align_val == "left" and has_multi_lines) or has_vert_punct):
+            is_vert = True
+        else:
+            # Infer from region polygon aspect ratio just like TextBlock
+            pts = [pt for poly in lines for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+            if pts:
+                xs = [float(p[0]) for p in pts]
+                ys = [float(p[1]) for p in pts]
+                w = max(xs) - min(xs)
+                h = max(ys) - min(ys)
+                is_vert = h > w * 1.15
 
     active_groups = list(rules_data.get("common") or []) + list(
         rules_data.get("vertical" if is_vert else "horizontal") or []

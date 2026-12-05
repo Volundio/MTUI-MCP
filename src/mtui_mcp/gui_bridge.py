@@ -1,6 +1,6 @@
 """Optional live IPC bridge to a running `manga-translator-ui --mcp` Qt GUI session.
 
-NOTE: Stock upstream `hgmzhn/manga-translator-ui` (`db60bb48`) does NOT ship
+NOTE: Stock upstream `hgmzhn/manga-translator-ui` does NOT ship
 `desktop_qt_ui/mcp_transport.py`, `mcp_client.py`, or a `--mcp` desktop CLI flag.
 This bridge activates only when running a custom `--mcp`-enabled desktop fork
 (Windows Named Pipe or Unix Domain Socket authenticated via `~/.cache/mtui-mcp/mtui-<hash>.key`).
