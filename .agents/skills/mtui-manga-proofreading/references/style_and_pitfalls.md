@@ -72,17 +72,19 @@
 
 ## 3. 修图协议
 
-### 3.1 框内（封闭白泡 / 方框）
-- **保护黑框**：`apply_mask_operations` 默认开启 `protect_bubble_borders=True`。初翻已经擦断的弧线，按审计给出的 `suggested_restore_rect_xyxy` 传 `erase_rects` 还原（对应 `bubble_border_eroded`）。
-- **清除残墨**：横排方框句首超出检测框的 `――`、竖排傍点 `・・・`、小振假名，用避开框线的内缩矩形加 `solid_fill` 抹白（对应 `inpaint_residual_ink`、`inpaint_gray_smudge`）。
+### 3.1 框内（封闭白泡 / 方框 / 爆刺泡 / 封闭黑泡）
+- **保护黑框**：`apply_mask_operations` 默认开启 `protect_bubble_borders=True`（如需强行擦除被护罩误挡的超大装饰字，才显式传 `protect_bubble_borders=False` 或改用 `add_polygons`）。初翻已经擦断的弧线或爆刺缺口，按审计给出的 `suggested_restore_rect_xyxy` 传 `erase_rects` 还原（对应 `bubble_border_eroded`）。
+- **清除残墨与防削断爆刺**：横排方框句首超出检测框的 `――`、竖排傍点 `・・・`、小振假名，用避开框线的内缩矩形加 `solid_fill` 抹白（对应 `inpaint_residual_ink`、`inpaint_gray_smudge`）。**爆刺 / 放射线 / 尖刺气泡严禁把整框外接矩形直接传入 `add_rects` + `solid_fill`**（会切出四边形白框削断尖刺）；须使用严格内缩的 `suggested_smudge_rect_xyxy` 或 `auto_detect_ink_rects`，贴近尖刺边缘处改用 `neural`。
+- **封闭黑底 / 纯黑气泡**：属于气泡而非框外无框字，切勿当作框外无框字套 `tight_halo_rects` 破坏干净黑底。
 - 框外周边的人物、服饰、道具、背景、网点、速度线、分镜线都不能误伤。
 
 ### 3.2 框外无框字（修图重灾区）
 文字直接压在原画上，笔画下面的像素必须由模型重建，做不到物理上零改动。目标是**把破坏面积和违和感降到最小**：
-1. **紧贴文字的遮罩**：`mtui_edit_mask_and_inpaint(..., tight_halo_rects=[[x1,y1,x2,y2]], inpaint_method="neural")`，只覆盖字的墨芯加描边光晕（外扩 +2~3px）。不要传宽大的 `add_rects`。个别漏擦的振假名或标点，只做极小范围的点补。
-2. **纹理接续**：框外一律用 `neural`（`lama_large`），禁止用 `solid_fill` 或 `telea`。
-3. **嵌字遮瑕与细竖线描边防丢失**：译文尽量顺着原文的轨迹排布，配 `stroke_width=0.22~0.28` 的白描边，自然盖住修补接缝。带描边的小字号区域（`stroke_width ≥ 0.15` 且 `fs ≤ 26px`，或框外 `stroke_width ≥ 0.20` 且 `fs ≤ 32px`）含极细破折号 `│` / `︱` 时，亚像素竖干灰度 `<128` 可能导致合成器漏画白描边（对应 `thin_dash_stroke_dropout_risk` warning）：复核若白描边断裂，可对该片段用 `richtext.v1` 设 `transform.scaleX=1.6` 或改用粗竖线 `┃┃`（`U+2503`）。
-4. **验收**：重点看 `verify-crops` 三联图的中间栏 `INPAINTED`。已删除的区域要确认已经 `restore_artwork`（对应 `[ORPHAN-MASK]`、`frameless_overmasked_artwork`、`frameless_artwork_scar`）。
+1. **已干净不重跑（防破坏性回退）**：先核查 `INPAINTED` / `before_result` 底图——如果初译 `lama_large` 已经修净、无明显残字或原画破坏，**严禁仅凭盲目操作重跑 `tight_halo_rects`**（以免重刷底图引入新瑕疵）。
+2. **紧贴文字的遮罩**：确需修补时使用 `mtui_edit_mask_and_inpaint(..., tight_halo_rects=[[x1,y1,x2,y2]], inpaint_method="neural")`，只覆盖字的墨芯加描边光晕（若返回 `tight_halo_aborted_rects`，说明提取塌陷或无白描边，改用精确 `erase_rects` / `add_polygons`）。不要传宽大的 `add_rects`。个别漏擦的振假名或标点，只做极小范围的点补。
+3. **纹理接续与严禁大贴片遮丑**：框外一律用 `neural`（`lama_large`），禁止用 `solid_fill` 或 `telea`。**`paste_overlays` 仅限最后兜底的微缝/局部网点克隆，严禁用大面积纯色或截图贴片盖在未擦净的原字上**（对应 `paste_overlay_hiding_dirty_inpaint` / `oversized_paste_overlay` warning，且 `verify-crops` 会强制展示 `[PASTE-OVL]` 三联底图暴露真实 `INPAINTED`）。
+4. **嵌字遮瑕与细竖线描边防丢失**：译文尽量顺着原文的轨迹排布，配 `stroke_width=0.22~0.28` 的白描边，自然盖住修补接缝。带描边的小字号区域（`stroke_width ≥ 0.15` 且 `fs ≤ 26px`，或框外 `stroke_width ≥ 0.20` 且 `fs ≤ 32px`）含极细破折号 `│` / `︱` 时，亚像素竖干灰度 `<128` 可能导致合成器漏画白描边（对应 `thin_dash_stroke_dropout_risk` warning）：复核若白描边断裂，可对该片段用 `richtext.v1` 设 `transform.scaleX=1.6` 或改用粗竖线 `┃┃`（`U+2503`）。
+5. **验收**：重点看 `verify-crops` 三联图的中间栏 `INPAINTED`。已删除的区域要确认已经 `restore_artwork`（对应 `[ORPHAN-MASK]`、`frameless_overmasked_artwork`、`frameless_artwork_scar`）。
 
 ---
 

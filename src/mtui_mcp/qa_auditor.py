@@ -1057,6 +1057,173 @@ def _estimate_raw_main_char_size(
     return 0.0
 
 
+def _point_to_bbox_dist(px: float, py: float, bbox: tuple[float, float, float, float]) -> float:
+    dx = max(bbox[0] - px, 0.0, px - bbox[2])
+    dy = max(bbox[1] - py, 0.0, py - bbox[3])
+    return math.hypot(dx, dy)
+
+
+def _segment_enclosed_dark_bubbles(
+    base_gray: np.ndarray,
+    inp_gray: np.ndarray,
+    mask_bin: np.ndarray,
+    regions: list[dict[str, Any]],
+) -> tuple[set[int], np.ndarray]:
+    """Segment enclosed solid-dark speech bubbles strictly separate from white `in_bubble_set`."""
+    h, w = inp_gray.shape[:2]
+    dark = (inp_gray <= 55).astype(np.uint8)
+    dark_clean = cv2.erode(dark, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(dark_clean, connectivity=4)
+    valid_dark_lbls: set[int] = set()
+    k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    for lb in range(1, n_cc):
+        x0, y0, bw0, bh0, area0 = cc_stats[lb]
+        edges0 = int(x0 <= 2) + int(y0 <= 2) + int(x0 + bw0 >= w - 2) + int(y0 + bh0 >= h - 2)
+        if area0 > 0.35 * w * h or edges0 > 2 or bw0 < 24 or bh0 < 24:
+            continue
+        rx1, ry1 = max(0, x0 - 6), max(0, y0 - 6)
+        rx2, ry2 = min(w, x0 + bw0 + 6), min(h, y0 + bh0 + 6)
+        comp_m = cc_labels[ry1:ry2, rx1:rx2] == lb
+        ring_m = (cv2.dilate(comp_m.astype(np.uint8), k_ring) > 0) & (~comp_m)
+        if not np.any(ring_m) or float(np.mean(base_gray[ry1:ry2, rx1:rx2][ring_m] >= 140)) < 0.28:
+            continue
+        if float(np.std(inp_gray[ry1:ry2, rx1:rx2][comp_m])) > 16.0:
+            continue
+        unm_comp = comp_m & (~mask_bin[ry1:ry2, rx1:rx2])
+        if int(np.sum(unm_comp)) < 100:
+            continue
+        ub = base_gray[ry1:ry2, rx1:rx2][unm_comp]
+        if float(np.std(ub)) <= 22.0 and float(np.mean(ub <= 65)) >= 0.85:
+            valid_dark_lbls.add(lb)
+
+    out_set: set[int] = set()
+    for r_idx, reg in enumerate(regions):
+        cx, cy = region_center(reg)
+        ix = max(0, min(w - 1, int(round(cx))))
+        iy = max(0, min(h - 1, int(round(cy))))
+        lb = int(cc_labels[iy, ix])
+        if lb == 0:
+            patch = cc_labels[max(0, iy - 4) : min(h, iy + 5), max(0, ix - 4) : min(w, ix + 5)]
+            nz = patch[patch > 0]
+            if nz.size > 0:
+                lb = int(np.bincount(nz).argmax())
+        if lb not in valid_dark_lbls:
+            continue
+        bx1, by1, bx2, by2 = region_bbox_xyxy(reg)
+        x1i, y1i = max(0, int(math.floor(bx1))), max(0, int(math.floor(by1)))
+        x2i, y2i = min(w, int(math.ceil(bx2))), min(h, int(math.ceil(by2)))
+        if x2i <= x1i or y2i <= y1i:
+            continue
+        if float(np.mean(cc_labels[y1i:y2i, x1i:x2i] == lb)) < 0.75:
+            continue
+        if float(np.percentile(base_gray[y1i:y2i, x1i:x2i], 50)) > 65.0:
+            continue
+        out_set.add(r_idx)
+    return out_set, cc_labels
+
+
+def _detect_halo_text_polarity(base_gray: np.ndarray, rect_xyxy: Sequence[float]) -> str:
+    """Classify stroked raw text polarity inside `rect_xyxy` as `'DARK'`, `'WHITE'`, or `'NONE'`."""
+    h, w = base_gray.shape[:2]
+    x1 = max(0, min(w - 1, int(math.floor(rect_xyxy[0]))))
+    y1 = max(0, min(h - 1, int(math.floor(rect_xyxy[1]))))
+    x2 = max(x1 + 1, min(w, int(math.ceil(rect_xyxy[2]))))
+    y2 = max(y1 + 1, min(h, int(math.ceil(rect_xyxy[3]))))
+    pad = 10
+    px1, py1 = max(0, x1 - pad), max(0, y1 - pad)
+    px2, py2 = min(w, x2 + pad), min(h, y2 + pad)
+    gray = base_gray[py1:py2, px1:px2]
+    ph, pw = gray.shape
+    in_x1, in_y1 = x1 - px1, y1 - py1
+    in_x2, in_y2 = x2 - px1, y2 - py1
+    in_w, in_h = max(1, in_x2 - in_x1), max(1, in_y2 - in_y1)
+    k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+
+    vcs: list[np.ndarray] = []
+    for core_bin, halo_bin in (
+        ((gray <= 85).astype(np.uint8), (gray >= 232).astype(np.uint8)),
+        ((gray >= 238).astype(np.uint8), (gray <= 65).astype(np.uint8)),
+    ):
+        n_c, c_lbl, c_stats, _ = cv2.connectedComponentsWithStats(core_bin, connectivity=8)
+        vc = np.zeros_like(core_bin)
+        for cid in range(1, n_c):
+            cx0, cy0, cw0, ch0, area = c_stats[cid]
+            if area < 8:
+                continue
+            comp = c_lbl == cid
+            inside_frac = float(comp[in_y1:in_y2, in_x1:in_x2].sum()) / max(1.0, float(area))
+            if inside_frac < 0.70 or (cw0 > in_w * 0.96 and ch0 > in_h * 0.85):
+                continue
+            rx0, ry0 = max(0, cx0 - 6), max(0, cy0 - 6)
+            rx1_c, ry1_c = min(pw, cx0 + cw0 + 6), min(ph, cy0 + ch0 + 6)
+            sub_c = comp[ry0:ry1_c, rx0:rx1_c].astype(np.uint8)
+            sub_core = core_bin[ry0:ry1_c, rx0:rx1_c]
+            sub_halo = halo_bin[ry0:ry1_c, rx0:rx1_c]
+            ring = (cv2.dilate(sub_c, k_ring) > 0) & (sub_core == 0)
+            rm = float(np.mean(sub_halo[ring] > 0)) if np.any(ring) else 0.0
+            passed = rm >= 0.62
+            if not passed and rm >= 0.48:
+                inv = np.where(sub_c > 0, 0, 255).astype(np.uint8)
+                ff = np.pad(inv, 1, mode="constant", constant_values=255)
+                cv2.floodFill(ff, np.zeros((ff.shape[0] + 2, ff.shape[1] + 2), dtype=np.uint8), (0, 0), 128)
+                filled_c = (ff[1:-1, 1:-1] != 128).astype(np.uint8)
+                ring_f = (cv2.dilate(filled_c, k_ring) > 0) & (filled_c == 0) & (sub_core == 0)
+                if np.any(ring_f) and float(np.mean(sub_halo[ring_f] > 0)) >= 0.62:
+                    passed = True
+            if passed:
+                vc[comp] = 1
+        vcs.append(vc)
+
+    dark_vc, white_vc = vcs[0], vcs[1]
+    dark_px, white_px = int(dark_vc.sum()), int(white_vc.sum())
+    if dark_px > 0 and white_px == 0:
+        return "DARK"
+    if white_px > 0 and dark_px == 0:
+        return "WHITE"
+    if dark_px > 0 and white_px > 0:
+        white_dil = cv2.dilate(white_vc, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+        n_d, d_lbl, d_stats, _ = cv2.connectedComponentsWithStats(dark_vc, connectivity=8)
+        standalone_dark_px = sum(
+            int(d_stats[did, cv2.CC_STAT_AREA]) for did in range(1, n_d) if not np.any((d_lbl == did) & white_dil)
+        )
+        if standalone_dark_px < max(40, int(0.06 * white_px)) and dark_px < 0.32 * white_px:
+            return "WHITE"
+        return "DARK"
+    return "NONE"
+
+
+def _paste_overlay_bbox_xyxy(ov: dict[str, Any], img_w: int, img_h: int) -> Optional[tuple[int, int, int, int, float]]:
+    """Compute clamped axis-aligned bbox `(x1, y1, x2, y2, raw_area)` for a visible `paste_overlays` entry."""
+    if not isinstance(ov, dict):
+        return None
+    if not ov.get("visible", True):
+        return None
+    if float(ov.get("opacity", 1.0) or 0.0) <= 0.05:
+        return None
+    ow = float(ov.get("width", 0.0) or 0.0)
+    oh = float(ov.get("height", 0.0) or 0.0)
+    if ow <= 0.0 or oh <= 0.0:
+        return None
+    cx = float(ov.get("center_x", 0.0) or 0.0)
+    cy = float(ov.get("center_y", 0.0) or 0.0)
+    rot = float(ov.get("rotation", 0.0) or 0.0)
+    hw, hh = ow * 0.5, oh * 0.5
+    if abs(rot) > 1e-3:
+        rad = math.radians(rot)
+        ca, sa = abs(math.cos(rad)), abs(math.sin(rad))
+        eff_hw = hw * ca + hh * sa
+        eff_hh = hw * sa + hh * ca
+    else:
+        eff_hw, eff_hh = hw, hh
+    x1 = max(0, min(img_w - 1, int(math.floor(cx - eff_hw))))
+    y1 = max(0, min(img_h - 1, int(math.floor(cy - eff_hh))))
+    x2 = max(x1, min(img_w, int(math.ceil(cx + eff_hw))))
+    y2 = max(y1, min(img_h, int(math.ceil(cy + eff_hh))))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2, ow * oh
+
+
 def _detect_structural_and_border_cv_issues(
     base_rgb: np.ndarray,
     inpainted_rgb: np.ndarray,
@@ -1066,6 +1233,7 @@ def _detect_structural_and_border_cv_issues(
     rendered_rgb: Optional[np.ndarray] = None,
     initial_regions: Optional[list[dict[str, Any]]] = None,
     yuzumarker_page_cache: Optional[dict[str, Any]] = None,
+    paste_overlays: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Detect:
     1) `same_bubble_split_regions`: >=2 horizontal-band-aligned regions split inside a single open speech bubble;
@@ -2191,8 +2359,9 @@ def _detect_structural_and_border_cv_issues(
                                 }
                             )
 
-    # Check 3 (`图1` V14_029 #8): Bubble/frame black border cut/eroded by mask overflow!
-    # Works on BOTH dark-background panels AND pure-white-background panels, including thin anti-aliased JPEG apex curves!
+    # Check 3 (`图1` V14_029 #8 & radial burst chop `V02_122 #0`): Bubble/frame/radial-burst black border cut/eroded by mask overflow!
+    # Works on BOTH dark-background panels AND pure-white-background panels, including thin anti-aliased JPEG apex curves and heavy black radial bursts!
+    reg_bboxes = [region_bbox_xyxy(r) for r in regions]
     if np.any(mask_bin):
         erased_aa = mask_bin & (base_gray < 172) & (inp_gray > 218)
         erased_dark = (
@@ -2200,24 +2369,27 @@ def _detect_structural_and_border_cv_issues(
         ) & mask_bin
         raw_unmasked_dark = (~mask_bin) & (base_gray < 155) & (inp_gray < 165)
         ns_b, sb_lbl, sb_stats, _ = cv2.connectedComponentsWithStats(raw_unmasked_dark.astype(np.uint8), connectivity=8)
-        surviving_border = np.zeros_like(raw_unmasked_dark, dtype=bool)
-        for sbid in range(1, ns_b):
-            _, _, sbw, sbh, sbarea = sb_stats[sbid]
-            if sbarea >= 45 and max(sbw, sbh) >= 24:
-                surviving_border[sb_lbl == sbid] = True
+        sb_keep = np.zeros(ns_b, dtype=bool)
+        if ns_b > 1:
+            sb_keep[1:] = (sb_stats[1:, cv2.CC_STAT_AREA] >= 45) & (
+                np.maximum(sb_stats[1:, cv2.CC_STAT_WIDTH], sb_stats[1:, cv2.CC_STAT_HEIGHT]) >= 24
+            )
+        surviving_border = sb_keep[sb_lbl]
         # Keep entire connected components of `erased_dark` that touch within 6px of `surviving_border` (even when a wide wiped top/bottom arc spans >120px!)
         near_surv_seed = cv2.dilate(surviving_border.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
         if np.any(erased_dark & near_surv_seed):
+            rc_cache: Optional[tuple[np.ndarray, np.ndarray, np.ndarray]] = None
             ne, e_lbl, e_stats, _ = cv2.connectedComponentsWithStats(erased_dark.astype(np.uint8), connectivity=8)
             for eid in range(1, ne):
-                ex, ey, ew, eh, earea = e_stats[eid]
-                if earea < 20 or max(ew, eh) < 10 or earea > max(ew, eh) * 16:
+                ex, ey, ew, eh, earea = [int(v) for v in e_stats[eid]]
+                if earea < 20 or max(ew, eh) < 10:
                     continue
                 px1, py1 = max(0, ex - 6), max(0, ey - 6)
                 px2, py2 = min(w, ex + ew + 6), min(h, ey + eh + 6)
                 seg = e_lbl[py1:py2, px1:px2] == eid
                 # Must contain genuine crisp dark raw ink (`base_gray < 115`), not pure light-gray screentone
-                if int(np.sum(seg & (base_gray[py1:py2, px1:px2] < 115))) < 14:
+                crisp = int(np.sum(seg & (base_gray[py1:py2, px1:px2] < 115)))
+                if crisp < 14:
                     continue
                 seg_ring = (cv2.dilate(seg.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0) & (~seg)
                 touch_surv = seg_ring & surviving_border[py1:py2, px1:px2]
@@ -2226,34 +2398,82 @@ def _detect_structural_and_border_cv_issues(
                 touch_grouped = cv2.dilate(touch_surv.astype(np.uint8), np.ones((5, 5), dtype=np.uint8))
                 nt, _, t_stats, t_cents = cv2.connectedComponentsWithStats(touch_grouped, connectivity=8)
                 valid_cids = [tid for tid in range(1, nt) if t_stats[tid, cv2.CC_STAT_AREA] >= 3]
-                if len(valid_cids) >= 2:
-                    max_end_dist = max(
+                max_end_dist = (
+                    max(
                         math.hypot(t_cents[a][0] - t_cents[b][0], t_cents[a][1] - t_cents[b][1])
                         for i_a, a in enumerate(valid_cids)
                         for b in valid_cids[i_a + 1 :]
                     )
-                    if max_end_dist >= 10.0:
-                        ecx, ecy = ex + ew * 0.5, ey + eh * 0.5
-                        near_r = min(range(len(reg_centers)), key=lambda k: math.hypot(ecx - reg_centers[k][0], ecy - reg_centers[k][1])) if reg_centers else None
-                        if near_r is not None and math.hypot(ecx - reg_centers[near_r][0], ecy - reg_centers[near_r][1]) <= 360.0:
-                            findings.append(
-                                {
-                                    "severity": "error",
-                                    "category": "bubble_border_eroded",
-                                    "region_index": int(near_r),
-                                    "message": (
-                                        f"Mask overflow near Region #{near_r} wiped out {int(earea)}px of continuous black speech-bubble/panel border "
-                                        f"at [{int(ex)}, {int(ey)}, {int(ex + ew)}, {int(ey + eh)}] (`图1`)! "
-                                        f"Restore the severed border cleanly via `mtui_edit_mask_and_inpaint(erase_rects=[[{int(max(0, ex - 2))}, {int(max(0, ey - 2))}, {int(min(w, ex + ew + 2))}, {int(min(h, ey + eh + 2))}]])`!"
-                                    ),
-                                    "suggested_restore_rect_xyxy": [
-                                        int(max(0, int(ex) - 2)),
-                                        int(max(0, int(ey) - 2)),
-                                        int(min(w, int(ex + ew) + 2)),
-                                        int(min(h, int(ey + eh) + 2)),
-                                    ],
-                                }
+                    if len(valid_cids) >= 2
+                    else 0.0
+                )
+
+                # Branch A: Original thin speech-bubble/panel outline cut
+                is_thin_cut = earea <= max(ew, eh) * 16 and len(valid_cids) >= 2 and max_end_dist >= 10.0
+
+                # Branch B: Heavy radial/burst/flash border chopped into a bright box (lazy raw_dark CC once per page)
+                is_burst_chop = False
+                if not is_thin_cut and crisp >= 120:
+                    touch_px = int(np.sum(touch_surv))
+                    ys_t, xs_t = np.nonzero(touch_surv)
+                    tw_c = int(xs_t.max() - xs_t.min()) + 1
+                    th_c = int(ys_t.max() - ys_t.min()) + 1
+                    touch_span = math.hypot(float(tw_c - 1), float(th_c - 1))
+                    is_wrapping_or_multi = (min(tw_c, th_c) >= 10) or (len(valid_cids) >= 2 and max_end_dist >= 10.0)
+                    if touch_px >= 35 and touch_span >= 22.0 and is_wrapping_or_multi:
+                        if rc_cache is None:
+                            raw_dark = (base_gray < 145).astype(np.uint8)
+                            n_rc, rc_lbl, rc_stats, _ = cv2.connectedComponentsWithStats(raw_dark, connectivity=8)
+                            rc_erased_counts = np.bincount(rc_lbl[erased_aa], minlength=n_rc)
+                            rc_cache = (rc_lbl, rc_stats, rc_erased_counts)
+                        rc_lbl, rc_stats, rc_erased_counts = rc_cache
+                        sub_rc = rc_lbl[py1:py2, px1:px2][seg & (base_gray[py1:py2, px1:px2] < 145)]
+                        sub_rc = sub_rc[sub_rc > 0]
+                        if sub_rc.size > 0:
+                            dom_rc = int(np.bincount(sub_rc).argmax())
+                            rc_area = int(rc_stats[dom_rc, cv2.CC_STAT_AREA])
+                            rc_w = int(rc_stats[dom_rc, cv2.CC_STAT_WIDTH])
+                            rc_h = int(rc_stats[dom_rc, cv2.CC_STAT_HEIGHT])
+                            surv_frac = (rc_area - int(rc_erased_counts[dom_rc])) / max(1.0, float(rc_area))
+                            bright_wiped = float(np.mean(inp_gray[py1:py2, px1:px2][seg] >= 235))
+                            if rc_area >= 4000 and max(rc_w, rc_h) >= 120 and surv_frac >= 0.70 and bright_wiped >= 0.70:
+                                is_burst_chop = True
+
+                if (is_thin_cut or is_burst_chop) and reg_bboxes:
+                    ecx, ecy = ex + ew * 0.5, ey + eh * 0.5
+                    near_r = min(range(len(reg_bboxes)), key=lambda k: _point_to_bbox_dist(ecx, ecy, reg_bboxes[k]))
+                    d_box = _point_to_bbox_dist(ecx, ecy, reg_bboxes[near_r])
+                    d_ctr = math.hypot(ecx - reg_centers[near_r][0], ecy - reg_centers[near_r][1])
+                    if d_box <= 120.0 or d_ctr <= 360.0:
+                        restore_rect = [
+                            int(max(0, ex - 2)),
+                            int(max(0, ey - 2)),
+                            int(min(w, ex + ew + 2)),
+                            int(min(h, ey + eh + 2)),
+                        ]
+                        if is_thin_cut:
+                            msg_eroded = (
+                                f"Mask overflow near Region #{near_r} wiped out {earea}px of continuous black speech-bubble/panel border "
+                                f"at [{ex}, {ey}, {ex + ew}, {ey + eh}] (`图1`)! "
+                                f"Restore the severed border cleanly via `mtui_edit_mask_and_inpaint(erase_rects=[{restore_rect}])`!"
                             )
+                        else:
+                            msg_eroded = (
+                                f"Mask overflow near Region #{near_r} chopped {earea}px out of a heavy black radial/burst/panel border "
+                                f"into a bright patch at [{ex}, {ey}, {ex + ew}, {ey + eh}]! "
+                                f"Restore the chopped spikes/border via `mtui_edit_mask_and_inpaint(erase_rects=[{restore_rect}], inpaint_method='neural')` — "
+                                "NEVER flood-fill radial burst borders with full-bbox `solid_fill`!"
+                            )
+                        findings.append(
+                            {
+                                "severity": "error",
+                                "category": "bubble_border_eroded",
+                                "region_index": int(near_r),
+                                "erosion_kind": "thin_cut" if is_thin_cut else "radial_burst_chop",
+                                "message": msg_eroded,
+                                "suggested_restore_rect_xyxy": restore_rect,
+                            }
+                        )
 
     # Check 4: Untranslated boxed/bubble SFX (enclosed clean white box/bubble with 0 regions and crisp black kana/SFX strokes)
     for lbl in range(1, n_cc):
@@ -2323,6 +2543,9 @@ def _detect_structural_and_border_cv_issues(
 
     # Check 7: Pure-white-paper gray smudge vs Frameless speed-line/limb flat-patch scar (`图12 V14_089 #0`)
     in_bubble_set = {r_idx for r_list in bubble_to_regs.values() for r_idx, _, _ in r_list}
+    reg_to_bub_lbl = {r_idx: lbl for lbl, r_list in bubble_to_regs.items() for r_idx, _, _ in r_list}
+    in_dark_bubble_set, _ = _segment_enclosed_dark_bubbles(base_gray, inp_gray, mask_bin, regions)
+    s_page = max(1.0, min(2.5, min(h, w) / 1350.0))
     for r_idx, reg in enumerate(regions):
         x1, y1, x2, y2 = region_bbox_xyxy(reg)
         bw, bh = x2 - x1, y2 - y1
@@ -2370,6 +2593,29 @@ def _detect_structural_and_border_cv_issues(
                 ex_x2, ex_y2 = min(w, int(x2) + 52), min(h, int(y2) + 24)
                 ex_m = mask_bin[ex_y1:ex_y2, ex_x1:ex_x2]
                 if np.any(ex_m):
+                    # T1-3: Cross-region sibling isolation — subtract sibling bboxes (±4px) from `ex_m` and clip suggested rect
+                    ex_m_own = ex_m.copy()
+                    sug_x1, sug_y1, sug_x2, sug_y2 = ex_x1, ex_y1, ex_x2, ex_y2
+                    for o_idx, (ox1, oy1, ox2, oy2) in enumerate(reg_bboxes):
+                        if o_idx == r_idx:
+                            continue
+                        ix1_s = max(ex_x1, int(math.floor(ox1)) - 4) - ex_x1
+                        iy1_s = max(ex_y1, int(math.floor(oy1)) - 4) - ex_y1
+                        ix2_s = min(ex_x2, int(math.ceil(ox2)) + 4) - ex_x1
+                        iy2_s = min(ex_y2, int(math.ceil(oy2)) + 4) - ex_y1
+                        if ix2_s > ix1_s and iy2_s > iy1_s:
+                            ex_m_own[iy1_s:iy2_s, ix1_s:ix2_s] = False
+                        if oy1 < sug_y2 and oy2 > sug_y1:
+                            if ox2 <= x1:
+                                sug_x1 = min(int(math.floor(x1)), max(sug_x1, int(math.ceil(ox2)) + 2))
+                            elif ox1 >= x2:
+                                sug_x2 = max(int(math.ceil(x2)), min(sug_x2, int(math.floor(ox1)) - 2))
+                        if ox1 < sug_x2 and ox2 > sug_x1:
+                            if oy2 <= y1:
+                                sug_y1 = min(int(math.floor(y1)), max(sug_y1, int(math.ceil(oy2)) + 2))
+                            elif oy1 >= y2:
+                                sug_y2 = max(int(math.ceil(y2)), min(sug_y2, int(math.floor(oy1)) - 2))
+
                     tight_m = extract_tight_halo_glyph_mask(base_rgb, [ex_x1, ex_y1, ex_x2, ex_y2], halo_dilate_px=6)[
                         ex_y1:ex_y2, ex_x1:ex_x2
                     ] > 0
@@ -2400,7 +2646,7 @@ def _detect_structural_and_border_cv_issues(
                             tight_m = (
                                 cv2.dilate(fb_tight, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 0
                             )
-                    over_m = ex_m & (~tight_m)
+                    over_m = ex_m_own & (~tight_m)
                     over_px = int(np.sum(over_m))
                     if over_px >= 1200:
                         ex_b = base_gray[ex_y1:ex_y2, ex_x1:ex_x2]
@@ -2411,12 +2657,74 @@ def _detect_structural_and_border_cv_issues(
                         gi_x = cv2.Sobel(ex_i, cv2.CV_32F, 1, 0, ksize=3)
                         gi_y = cv2.Sobel(ex_i, cv2.CV_32F, 0, 1, ksize=3)
                         grad_i_ex = np.hypot(gi_x, gi_y)
-                        wiped_detail = over_m & (
-                            ((grad_b_ex >= 24.0) & (grad_i_ex < 0.45 * grad_b_ex))
-                            | ((grad_b_ex >= 34.0) & (np.abs(ex_b.astype(np.int16) - ex_i.astype(np.int16)) >= 22))
+
+                        # T2-1: Halftone phase-shift invariance (macro low-pass + local texture energy)
+                        lp_b = cv2.GaussianBlur(ex_b.astype(np.float32), (9, 9), 2.0)
+                        lp_i = cv2.GaussianBlur(ex_i.astype(np.float32), (9, 9), 2.0)
+                        glp_b = np.hypot(
+                            cv2.Sobel(lp_b, cv2.CV_32F, 1, 0, ksize=3),
+                            cv2.Sobel(lp_b, cv2.CV_32F, 0, 1, ksize=3),
+                        )
+                        glp_i = np.hypot(
+                            cv2.Sobel(lp_i, cv2.CV_32F, 1, 0, ksize=3),
+                            cv2.Sobel(lp_i, cv2.CV_32F, 0, 1, ksize=3),
+                        )
+                        tex_b = cv2.GaussianBlur(grad_b_ex, (9, 9), 2.2)
+                        tex_i = cv2.GaussianBlur(grad_i_ex, (9, 9), 2.2)
+                        macro_or_tex_loss = (
+                            (tex_i < 0.58 * tex_b)
+                            | (np.abs(lp_b - lp_i) >= 14.0)
+                            | ((glp_b >= 22.0) & (glp_i < 0.55 * glp_b))
+                        )
+                        wiped_detail = (
+                            over_m
+                            & (
+                                ((grad_b_ex >= 24.0) & (grad_i_ex < 0.45 * grad_b_ex))
+                                | ((grad_b_ex >= 34.0) & (np.abs(ex_b.astype(np.int16) - ex_i.astype(np.int16)) >= 22))
+                            )
+                            & macro_or_tex_loss
                         )
                         wiped_edge_px = int(np.sum(wiped_detail))
-                        if wiped_edge_px >= 200:
+
+                        # T2-2: Enclosed solid-dark bubbles & flat-dark interiors (STRICTLY separate from white `in_bubble_set`,
+                        # NEVER exempt when raw text polarity is DARK, and disabled on bright-artwork spill outside `tb`!)
+                        bx1_i, by1_i = max(0, int(math.floor(x1))), max(0, int(math.floor(y1)))
+                        bx2_i, by2_i = min(w, int(math.ceil(x2))), min(h, int(math.ceil(y2)))
+                        raw_p50_bbox = (
+                            float(np.percentile(base_gray[by1_i:by2_i, bx1_i:bx2_i], 50))
+                            if (bx2_i > bx1_i and by2_i > by1_i)
+                            else 255.0
+                        )
+                        is_flat_dark_bg = (
+                            int(np.sum(outer_unmasked)) >= 200
+                            and float(np.mean(outer_base[outer_unmasked] <= 55)) >= 0.85
+                            and outer_grad_p85 < 20.0
+                            and float(np.percentile(sub_i, 75)) <= 80.0
+                            and raw_p50_bbox <= 65.0
+                        )
+                        skip_dark_exempt = False
+                        effective_wiped_px = wiped_edge_px
+                        if (r_idx in in_dark_bubble_set) or is_flat_dark_bg:
+                            outside_tb = np.ones(ex_m.shape, dtype=bool)
+                            if tb_x2 > tb_x1 and tb_y2 > tb_y1:
+                                outside_tb[tb_y1 - ex_y1 : tb_y2 - ex_y1, tb_x1 - ex_x1 : tb_x2 - ex_x1] = False
+                            bright_spill = (
+                                over_m
+                                & outside_tb
+                                & (
+                                    ((ex_b >= 80) & (glp_b >= 22.0) & wiped_detail)
+                                    | ((ex_b >= 110) & (ex_i <= 75) & ((lp_b - lp_i) >= 45.0))
+                                )
+                            )
+                            bright_spill_px = int(np.sum(bright_spill))
+                            if bright_spill_px >= 200:
+                                effective_wiped_px = max(wiped_edge_px, bright_spill_px)
+                            else:
+                                halo_pol = _detect_halo_text_polarity(base_gray, [ex_x1, ex_y1, ex_x2, ex_y2])
+                                if halo_pol != "DARK":
+                                    skip_dark_exempt = True
+
+                        if (not skip_dark_exempt) and effective_wiped_px >= 200:
                             if used_unhaloed_fallback:
                                 finding_entry: dict[str, Any] = {
                                     "severity": "error",
@@ -2426,12 +2734,12 @@ def _detect_structural_and_border_cv_issues(
                                     "suggested_keep_bbox_xyxy": [tb_x1, tb_y1, tb_x2, tb_y2],
                                     "metrics": {
                                         "overmasked_px": int(over_px),
-                                        "wiped_edge_px": int(wiped_edge_px),
+                                        "wiped_edge_px": int(effective_wiped_px),
                                         "unhaloed_fallback": True,
                                     },
                                     "message": (
                                         f"Un-haloed frameless Region #{r_idx} ({visible_text_of_region(reg)!r}) over-masked {over_px}px outside glyph strokes "
-                                        f"and damaged {wiped_edge_px}px of surrounding raw artwork in [{ex_x1}, {ex_y1}, {ex_x2}, {ex_y2}]! "
+                                        f"and damaged {effective_wiped_px}px of surrounding raw artwork in [{sug_x1}, {sug_y1}, {sug_x2}, {sug_y2}]! "
                                         f"Because these raw glyphs have no white halo, do NOT use `tight_halo_rects`; instead trim excess background mask via "
                                         f"`mtui_edit_mask_and_inpaint(erase_rects=[...], inpaint_method='neural')` while preserving tight stroke coverage inside [{tb_x1}, {tb_y1}, {tb_x2}, {tb_y2}]!"
                                     ),
@@ -2442,16 +2750,16 @@ def _detect_structural_and_border_cv_issues(
                                     "category": "frameless_overmasked_artwork",
                                     "region_index": int(r_idx),
                                     "unhaloed_fallback": False,
-                                    "suggested_tight_halo_rect_xyxy": [ex_x1, ex_y1, ex_x2, ex_y2],
+                                    "suggested_tight_halo_rect_xyxy": [sug_x1, sug_y1, sug_x2, sug_y2],
                                     "metrics": {
                                         "overmasked_px": int(over_px),
-                                        "wiped_edge_px": int(wiped_edge_px),
+                                        "wiped_edge_px": int(effective_wiped_px),
                                         "unhaloed_fallback": False,
                                     },
                                     "message": (
                                         f"Frameless Region #{r_idx} ({visible_text_of_region(reg)!r}) over-masked {over_px}px outside glyph strokes "
-                                        f"and damaged {wiped_edge_px}px of surrounding raw artwork (linework, screentones, clothing, props, speed lines, or character details) in "
-                                        f"[{ex_x1}, {ex_y1}, {ex_x2}, {ex_y2}]! Use `mtui_edit_mask_and_inpaint(tight_halo_rects=[[{ex_x1}, {ex_y1}, {ex_x2}, {ex_y2}]], inpaint_method='neural')` "
+                                        f"and damaged {effective_wiped_px}px of surrounding raw artwork (linework, screentones, clothing, props, speed lines, or character details) in "
+                                        f"[{sug_x1}, {sug_y1}, {sug_x2}, {sug_y2}]! Use `mtui_edit_mask_and_inpaint(tight_halo_rects=[[{sug_x1}, {sug_y1}, {sug_x2}, {sug_y2}]], inpaint_method='neural')` "
                                         "to shrink the mask strictly to glyph+halo and minimize impact on the raw artwork!"
                                     ),
                                 }
@@ -2480,19 +2788,98 @@ def _detect_structural_and_border_cv_issues(
                         }
                     )
             elif r_idx in in_bubble_set or ring_white_ratio >= 0.90:
-                gray_smudge = sub_m & (sub_b >= 245) & (sub_i >= 120) & (sub_i <= 234)
-                if int(np.sum(gray_smudge)) >= 180:
-                    findings.append(
-                        {
-                            "severity": "warning",
-                            "category": "inpaint_gray_smudge",
-                            "region_index": int(r_idx),
-                            "message": (
-                                f"Region #{r_idx} inside pure-white area has {int(np.sum(gray_smudge))}px of gray smudge "
-                                f"in [{sx1}, {sy1}, {sx2}, {sy2}] — re-inpaint cleanly with `solid_fill`!"
-                            ),
-                        }
+                # T1-7 + T2-4: Edge-distance, hole-filled adaptive interior, sparse halftone-dot & tight-rect smudge detection
+                if not _is_frameless_stroked_region(reg, sw_frameless_cut):
+                    in_bub_now = r_idx in in_bubble_set
+                    ring_gray_art_ratio = (
+                        float(np.mean((outer_base[outer_unmasked] >= 90) & (outer_base[outer_unmasked] <= 232)))
+                        if np.any(outer_unmasked)
+                        else 0.0
                     )
+                    if in_bub_now or ring_gray_art_ratio < 0.12:
+                        erode_r = 9
+                        bub_lbl_s = reg_to_bub_lbl.get(r_idx)
+                        if in_bub_now and bub_lbl_s is not None:
+                            bub_w_s = int(cc_stats[bub_lbl_s, cv2.CC_STAT_WIDTH])
+                            bub_h_s = int(cc_stats[bub_lbl_s, cv2.CC_STAT_HEIGHT])
+                            erode_r = min(9, max(4, int(min(bub_w_s, bub_h_s) * 0.25)))
+                        dist_thr = float(min(10, erode_r + 1))
+
+                        pad_s = 16
+                        px1_s, py1_s = max(0, sx1 - pad_s), max(0, sy1 - pad_s)
+                        px2_s, py2_s = min(w, sx2 + pad_s), min(h, sy2 + pad_s)
+                        p_nonwhite = (~mask_bin[py1_s:py2_s, px1_s:px2_s]) & (base_gray[py1_s:py2_s, px1_s:px2_s] < 210)
+                        if np.any(p_nonwhite):
+                            dt_art = cv2.distanceTransform((~p_nonwhite).astype(np.uint8), cv2.DIST_L2, 5)
+                            dist_to_art = dt_art[sy1 - py1_s : sy2 - py1_s, sx1 - px1_s : sx2 - px1_s]
+                        else:
+                            dist_to_art = np.full(sub_b.shape, 999.0, dtype=np.float32)
+
+                        safe_zone = dist_to_art >= dist_thr
+                        bub_filled_sub: Optional[np.ndarray] = None
+                        if in_bub_now and bub_lbl_s is not None:
+                            sub_bub = cc_labels[py1_s:py2_s, px1_s:px2_s] == bub_lbl_s
+                            inv_b = np.where(sub_bub, 0, 255).astype(np.uint8)
+                            ff = np.pad(inv_b, 1, mode="constant", constant_values=255)
+                            ff_m = np.zeros((inv_b.shape[0] + 4, inv_b.shape[1] + 4), dtype=np.uint8)
+                            cv2.floodFill(ff, ff_m, (0, 0), 128)
+                            bub_filled = (sub_bub | (ff[1:-1, 1:-1] == 255)).astype(np.uint8)
+                            k_er = erode_r * 2 + 1
+                            bub_safe = cv2.erode(bub_filled, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_er, k_er))) > 0
+                            bub_filled_sub = bub_filled[sy1 - py1_s : sy2 - py1_s, sx1 - px1_s : sx2 - px1_s] > 0
+                            safe_zone = safe_zone & bub_safe[sy1 - py1_s : sy2 - py1_s, sx1 - px1_s : sx2 - px1_s]
+
+                        bg_scope = (~sub_m) & (bub_filled_sub if bub_filled_sub is not None else True)
+                        unm_bright = bg_scope & (sub_b >= 220)
+                        unm_p25 = float(np.percentile(sub_b[unm_bright], 25)) if np.any(unm_bright) else 255.0
+                        in_gray_art = (
+                            float(np.mean((sub_b[bg_scope] >= 90) & (sub_b[bg_scope] <= 232)))
+                            if np.any(bg_scope)
+                            else 0.0
+                        )
+                        if unm_p25 >= 246.0 and in_gray_art < 0.15:
+                            raw_smudge = sub_m & safe_zone & (sub_b >= 245) & (sub_i >= 120) & (sub_i <= 228)
+                            sm_u8 = raw_smudge.astype(np.uint8)
+                            sm_seed = cv2.morphologyEx(sm_u8, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+                            gray_smudge = np.zeros_like(raw_smudge, dtype=bool)
+                            if np.any(sm_seed):
+                                n_sm, sm_lbl, sm_stats, _ = cv2.connectedComponentsWithStats(sm_u8, connectivity=8)
+                                has_seed = np.bincount(sm_lbl[sm_seed > 0], minlength=n_sm) > 0
+                                min_sm_blob = int(round(24 * s_page * s_page))
+                                sm_keep = np.zeros(n_sm, dtype=bool)
+                                if n_sm > 1:
+                                    sm_keep[1:] = has_seed[1:] & (sm_stats[1:, cv2.CC_STAT_AREA] >= min_sm_blob)
+                                gray_smudge = sm_keep[sm_lbl]
+                            smudge_px = int(np.sum(gray_smudge))
+                            if smudge_px >= 180:
+                                ys_s, xs_s = np.nonzero(gray_smudge)
+                                sm_rect = [
+                                    int(sx1 + int(xs_s.min())),
+                                    int(sy1 + int(ys_s.min())),
+                                    int(sx1 + int(xs_s.max()) + 1),
+                                    int(sy1 + int(ys_s.max()) + 1),
+                                ]
+                                touches_dark_edge = bool(np.any((~sub_m) & (sub_b < 145))) or float(np.min(dist_to_art)) < 4.0
+                                if touches_dark_edge:
+                                    sm_msg = (
+                                        f"Region #{r_idx} inside pure-white area has {smudge_px}px of interior gray smudge "
+                                        f"at {sm_rect} — repair ONLY the tight interior rect `add_rects=[{sm_rect}]` with `solid_fill` "
+                                        "(or use `neural` near spike tips); NEVER pass the region's full outer bbox into `solid_fill`!"
+                                    )
+                                else:
+                                    sm_msg = (
+                                        f"Region #{r_idx} inside pure-white area has {smudge_px}px of interior gray smudge "
+                                        f"at {sm_rect} — re-inpaint cleanly with `solid_fill` on `add_rects=[{sm_rect}]`!"
+                                    )
+                                findings.append(
+                                    {
+                                        "severity": "warning",
+                                        "category": "inpaint_gray_smudge",
+                                        "region_index": int(r_idx),
+                                        "suggested_smudge_rect_xyxy": sm_rect,
+                                        "message": sm_msg,
+                                    }
+                                )
         if r_idx not in in_bubble_set:
             # Check extended strip along reading axis for un-erased raw characters on white background (e.g. partial bbox on footer/4-koma)
             d_raw = str(reg.get("direction") or "auto").lower()
@@ -2678,6 +3065,78 @@ def _detect_structural_and_border_cv_issues(
                         ),
                     }
                 )
+
+    # Check 13 (T2-3): `paste_overlays` audit — catch giant/cheat overlays hiding un-erased raw text (both `warning`)
+    if paste_overlays:
+        for ov in paste_overlays:
+            ov_box = _paste_overlay_bbox_xyxy(ov, w, h)
+            if ov_box is None:
+                continue
+            ox1, oy1, ox2, oy2, ov_area = ov_box
+            ov_id = str(ov.get("id") or "")
+            ov_name = str(ov.get("name") or "")
+            rem_glyph_px_cache: Optional[int] = None
+            for r_idx, (rx1_r, ry1_r, rx2_r, ry2_r) in enumerate(reg_bboxes):
+                ix1_o = max(float(ox1), rx1_r)
+                iy1_o = max(float(oy1), ry1_r)
+                ix2_o = min(float(ox2), rx2_r)
+                iy2_o = min(float(oy2), ry2_r)
+                if ix2_o <= ix1_o or iy2_o <= iy1_o:
+                    continue
+                reg_area = max(1.0, (rx2_r - rx1_r) * (ry2_r - ry1_r))
+                cov_ratio = ((ix2_o - ix1_o) * (iy2_o - iy1_o)) / reg_area
+                flagged_dirty = False
+                if cov_ratio >= 0.35 and ov_area >= 4000.0:
+                    if rem_glyph_px_cache is None:
+                        px1_ov, py1_ov = max(0, ox1 - 2), max(0, oy1 - 2)
+                        px2_ov, py2_ov = min(w, ox2 + 2), min(h, oy2 + 2)
+                        rem_under = (
+                            extract_tight_halo_glyph_mask(inpainted_rgb, [px1_ov, py1_ov, px2_ov, py2_ov], halo_dilate_px=0)[
+                                py1_ov:py2_ov, px1_ov:px2_ov
+                            ]
+                            > 0
+                        ) & (~mask_bin[py1_ov:py2_ov, px1_ov:px2_ov])
+                        rem_glyph_px_cache = int(np.sum(rem_under))
+                    if rem_glyph_px_cache >= 200:
+                        flagged_dirty = True
+                        findings.append(
+                            {
+                                "severity": "warning",
+                                "category": "paste_overlay_hiding_dirty_inpaint",
+                                "region_index": int(r_idx),
+                                "overlay_id": ov_id,
+                                "overlay_bbox_xyxy": [ox1, oy1, ox2, oy2],
+                                "metrics": {
+                                    "overlay_area": int(round(ov_area)),
+                                    "region_coverage": round(cov_ratio, 3),
+                                    "unmasked_glyph_px": int(rem_glyph_px_cache),
+                                },
+                                "message": (
+                                    f"Paste overlay {ov_name!r} (id={ov_id!r}, {int(round(ov_area))}px, covers {cov_ratio * 100:.0f}% of Region #{r_idx}) "
+                                    f"hides ~{rem_glyph_px_cache}px of un-erased raw stroked glyphs on naked `inpainted_rgb` at [{ox1}, {oy1}, {ox2}, {oy2}] — "
+                                    "remove the cover-up overlay and properly mask + neural-inpaint the underlying raw text!"
+                                ),
+                            }
+                        )
+                if (not flagged_dirty) and cov_ratio >= 0.45 and ov_area >= 15000.0:
+                    findings.append(
+                        {
+                            "severity": "warning",
+                            "category": "oversized_paste_overlay",
+                            "region_index": int(r_idx),
+                            "overlay_id": ov_id,
+                            "overlay_bbox_xyxy": [ox1, oy1, ox2, oy2],
+                            "metrics": {
+                                "overlay_area": int(round(ov_area)),
+                                "region_coverage": round(cov_ratio, 3),
+                            },
+                            "message": (
+                                f"Oversized paste overlay {ov_name!r} (id={ov_id!r}, {int(round(ov_area))}px, covers {cov_ratio * 100:.0f}% of Region #{r_idx}) "
+                                f"sits over [{ox1}, {oy1}, {ox2}, {oy2}] — `paste_overlays` is strictly for small last-resort micro-clones, "
+                                "not giant patches over dialogue regions!"
+                            ),
+                        }
+                    )
 
     return findings
 
@@ -3223,6 +3682,7 @@ def _audit_single_page_with_meta(
             rendered_rgb=rendered_rgb,
             initial_regions=initial_regions,
             yuzumarker_page_cache=yuzumarker_page_cache,
+            paste_overlays=image_data.get("paste_overlays"),
         )
         issues.extend(struct_findings)
     else:

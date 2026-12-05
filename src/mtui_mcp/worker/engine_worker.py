@@ -406,7 +406,7 @@ class EngineRuntime:
 
             display_base_path = os.path.abspath(params["display_base_path"])
             inpainted_path = os.path.abspath(params["inpainted_path"])
-            padding = max(16, int(params.get("padding", 50)))
+            padding = max(16, int(params.get("padding", 128)))
             full_reinpaint = bool(params.get("full_reinpaint", False))
 
             with Image.open(display_base_path) as im:

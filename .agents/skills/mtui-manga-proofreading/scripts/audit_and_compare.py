@@ -1422,6 +1422,31 @@ def cmd_verify_crops(
         in_bubbles = _classify_page_regions_in_bubble(inp_gray, regs) if regs else []
         reg_stroke_hw, reg_stem_hw, regular_ref_hw = measure_page_stroke_metrics(base_gray, inp_gray, regs) if regs else ({}, {}, 2.20)
 
+        visible_overlay_boxes: list[tuple[float, float, float, float]] = []
+        for ov in img_data.get("paste_overlays") or []:
+            if not isinstance(ov, dict) or ov.get("visible", True) is False:
+                continue
+            try:
+                op_val = float(ov.get("opacity", 1.0) if ov.get("opacity") is not None else 1.0)
+                ow = float(ov.get("width") or 0.0)
+                oh = float(ov.get("height") or 0.0)
+                ocx = float(ov.get("center_x") or 0.0)
+                ocy = float(ov.get("center_y") or 0.0)
+                orot = float(ov.get("rotation") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if op_val <= 0.0 or ow <= 0.0 or oh <= 0.0:
+                continue
+            hw_o, hh_o = ow * 0.5, oh * 0.5
+            if abs(orot) >= 0.5:
+                rad_o = math.radians(orot)
+                ca_o, sa_o = abs(math.cos(rad_o)), abs(math.sin(rad_o))
+                rx_o = hw_o * ca_o + hh_o * sa_o
+                ry_o = hw_o * sa_o + hh_o * ca_o
+            else:
+                rx_o, ry_o = hw_o, hh_o
+            visible_overlay_boxes.append((ocx - rx_o, ocy - ry_o, ocx + rx_o, ocy + ry_o))
+
         # Sort regions in manga reading order (top-to-bottom bands, right-to-left within band)
         ordered: list[tuple[int, dict, float, float]] = []
         active_boxes: list[tuple[float, float, float, float]] = []
@@ -1484,7 +1509,12 @@ def cmd_verify_crops(
             if ux2 - ux1 < 24 or uy2 - uy1 < 24:
                 continue
 
-            show_3panel = (not is_in_bub) and (inp_im is not None)
+            intersecting_ovl_count = sum(
+                1
+                for ox1, oy1, ox2, oy2 in visible_overlay_boxes
+                if min(float(ux2), ox2) > max(float(ux1), ox1) and min(float(uy2), oy2) > max(float(uy1), oy1)
+            )
+            show_3panel = ((not is_in_bub) or intersecting_ovl_count > 0) and (inp_im is not None)
             c_raw = raw_im.crop((ux1, uy1, ux2, uy2))
             c_ren = ren_im.crop((ux1, uy1, ux2, uy2))
             c_inp = inp_im.crop((ux1, uy1, ux2, uy2)) if show_3panel and inp_im is not None else None
@@ -1556,11 +1586,17 @@ def cmd_verify_crops(
                 flagged_attention += 1
                 hdr_col = (255, 145, 95)
                 ctx_badge = "[BUBBLE 气泡框]"
+            elif intersecting_ovl_count > 0:
+                flagged_attention += 1
+                hdr_col = (255, 195, 95)
+                ctx_badge = "[BUBBLE 气泡框]"
             else:
                 hdr_col = (145, 235, 185)
                 ctx_badge = "[BUBBLE 气泡框]"
             if has_persp_quad:
                 ctx_badge = f"{ctx_badge} [PERSP-QUAD]"
+            if intersecting_ovl_count > 0:
+                ctx_badge = f"{ctx_badge} [PASTE-OVL x{intersecting_ovl_count}]"
 
             hdr_h = 74
             gap = 10

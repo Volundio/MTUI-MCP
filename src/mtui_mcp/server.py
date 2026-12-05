@@ -27,6 +27,7 @@ from .local_inpaint import (
     apply_incremental_local_repair,
     apply_mask_operations,
     delete_regions_from_page,
+    extract_bubble_border_shield,
     manage_page_paste_overlays,
     merge_regions_on_page,
 )
@@ -646,6 +647,7 @@ def mtui_edit_mask_and_inpaint(
     blur_radius: Optional[int] = None,
     full_reinpaint: bool = False,
     re_render: bool = True,
+    protect_bubble_borders: bool = True,
 ) -> str:
     """Refine the text-removal mask and repair the inpainted background image (erasing leftover strokes OR restoring over-erased artwork!).
 
@@ -656,11 +658,12 @@ def mtui_edit_mask_and_inpaint(
       * `add_brush_strokes`: `[{"points": [[x, y], ...], "radius": 12}, ...]`
       * `dilate_regions`: `[{"region_index": 0, "pixels": 8}, ...]` (expand mask around a region)
       * `auto_detect_ink_rects`: `[[x1, y1, x2, y2], ...]` (auto-thresholds only dark ink inside a bubble!)
-      * `tight_halo_rects`: `[[x1, y1, x2, y2], ...]` (**MANDATORY for frameless text over faces/eyes/hair/speedlines**: clears any bloated rectangular mask back to crisp `Raw` pixels and masks ONLY the tight `glyph + halo` contour!)
+      * `tight_halo_rects`: `[[x1, y1, x2, y2], ...]` (**MANDATORY for frameless text over faces/eyes/hair/speedlines**: clears any bloated rectangular mask back to crisp `Raw` pixels and masks ONLY the tight `glyph + halo` contour; automatically aborts without wiping the existing mask and reports `tight_halo_aborted_rects` if `<40px` is extracted or a dense-glyph collapse is detected!)
     - Restore accidentally erased artwork / panel borders / screentones:
       * `erase_rects` / `erase_polygons` / `erase_brush_strokes`: Clears mask in those areas and immediately restores crisp original image pixels!
+    - `protect_bubble_borders`: `True` (default) shields continuous hollow bubble/panel outlines during `add_rects`/`dilate_regions`/`auto_detect_ink_rects` and `solid_fill` sampling (reporting `border_shield_protected_pixels`); set `False` ONLY when intentionally erasing a border/frame or hollow calligraphy glyph.
     - `inpaint_method`:
-      * `"neural"` (default): Uses `manga-translator-ui`'s `lama_large` / `lama_mpe` GPU inpainter on ONLY the `[x1-50..x2+50, y1-50..y2+50]` delta crop (<1s!), or full-page when `neural_inpainter="blur"`.
+      * `"neural"` (default): Uses `manga-translator-ui`'s `lama_large` / `lama_mpe` GPU inpainter on ONLY the `[x1-128..x2+128, y1-128..y2+128]` delta crop (<1s!), or full-page when `neural_inpainter="blur"`.
       * `"solid_fill"`: Instant clean fill using median surrounding bubble color (ideal for pure white speech bubbles!).
       * `"telea"` / `"ns"`: Fast local OpenCV inpainting without loading neural models.
       * `"blur"`: Full-page frosted-glass blur inpainting (`blur_radius` `0..200`, `0` = adaptive; for colored webtoon/CG translucent overlays).
@@ -674,6 +677,8 @@ def mtui_edit_mask_and_inpaint(
     regions = image_data.get("regions", [])
     prev_mask = decode_mask_base64(image_data.get("mask_raw"), base_rgb.shape[:2])
 
+    aborted_tight_halo: list[dict[str, Any]] = []
+    shield_stats: dict[str, int] = {}
     new_mask, added_delta, removed_delta = apply_mask_operations(
         prev_mask,
         base_rgb,
@@ -687,6 +692,9 @@ def mtui_edit_mask_and_inpaint(
         erase_rects=erase_rects,
         erase_polygons=erase_polygons,
         erase_brush_strokes=erase_brush_strokes,
+        protect_bubble_borders=protect_bubble_borders,
+        aborted_tight_halo_rects=aborted_tight_halo,
+        shield_stats=shield_stats,
     )
 
     new_mask_b64 = encode_mask_base64(new_mask)
@@ -731,6 +739,8 @@ def mtui_edit_mask_and_inpaint(
                 cfg_br = (cfg_dict.get("inpainter") or {}).get("blur_radius", 0)
                 resolved_blur_radius = max(0, min(200, int(cfg_br or 0)))
             repair_kwargs["blur_radius"] = resolved_blur_radius
+        elif fallback_method == "solid_fill" and protect_bubble_borders:
+            repair_kwargs["border_shield"] = extract_bubble_border_shield(base_rgb)
         repaired = apply_incremental_local_repair(
             base_rgb,
             prev_inpaint,
@@ -752,15 +762,17 @@ def mtui_edit_mask_and_inpaint(
     refreshed = resolve_page_paths(refreshed.source_path)
     render_info = _render_single_page_via_worker(refreshed) if re_render else None
 
-    return _json_text(
-        {
-            "page_name": refreshed.source_path.name,
-            "added_mask_pixels": added_px,
-            "removed_mask_pixels": removed_px,
-            "inpaint_result": inpaint_info,
-            "render_result": render_info,
-        }
-    )
+    response_payload: dict[str, Any] = {
+        "page_name": refreshed.source_path.name,
+        "added_mask_pixels": added_px,
+        "removed_mask_pixels": removed_px,
+        "border_shield_protected_pixels": int(shield_stats.get("border_shield_protected_pixels", 0)),
+        "inpaint_result": inpaint_info,
+        "render_result": render_info,
+    }
+    if aborted_tight_halo:
+        response_payload["tight_halo_aborted_rects"] = aborted_tight_halo
+    return _json_text(response_payload)
 
 
 @mcp.tool()

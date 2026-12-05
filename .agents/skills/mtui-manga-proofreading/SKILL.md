@@ -49,7 +49,7 @@ description: >-
 | 4 | **竖排气泡 `alignment` 保持 `"left"`（每列齐顶）或 `"auto"`**；整体居中只靠 `center-bubbles` 调 `center` | `"center"` 会让短列上下居中，列首错位 |
 | 5 | **YuzuMarker `pred_conf ≥ 0.90` 的字体判断已锁定**：要推翻，必须先用 `mtui_inspect_region_visual` 看单框高清原图并找到证据 | 凭缩略图推翻高置信结果，是过去最常见的倒退原因 |
 | 6 | **本身已经很粗的字库一律 `bold=False`**；原图是粗体时绝不能留在细字重 | 叠假粗会糊成一团，漏掉粗体则丢失语气 |
-| 7 | **修图只动文字本身**：气泡黑框和框外原画零误伤；框外无框字用 `tight_halo_rects` + `neural`，禁止大矩形、`solid_fill`、`telea` | 框外字底下就是原画，大面积遮罩会铲平网点和线条 |
+| 7 | **修图只动文字本身**：气泡黑框和框外原画零误伤；初译 `INPAINTED` / `before_result` 已干净时严禁重跑 `tight_halo_rects`；封闭黑底/纯黑气泡不属于框外无框字；爆刺/放射线气泡严禁对整框外接矩形做 `add_rects` + `solid_fill`；框外无框字用 `tight_halo_rects` + `neural`（禁止大矩形、`solid_fill`、`telea`）；`paste_overlays` 仅作微缝克隆兜底，严禁用大贴片遮盖未擦净原字 | 误重跑会毁掉干净底图，大白框会削断爆刺，大贴片只是遮丑不是修净 |
 | 8 | **封面署名、页眉书名刊头、预告页框外宣传语不翻译**，用 `mtui_delete_regions(restore_artwork=True)` 还原原画 | 这些属于装帧，不是正文 |
 | 9 | **Gate B 改过的页必须回归验证**：`newly_introduced_error_count == 0`，且改动页 100% 重新出图逐张复核 | 防止越改越坏 |
 
@@ -88,7 +88,7 @@ aac translate-raw --chapter-dir "<CHAPTER>" --backup-before-dir "<QA>/before_res
   - `0.84 ~ 0.90`：一般可以采用，但如果和同页同款原字冲突，以 1:1 看原图的结论为准；
   - `< 0.84` 或 `top1 < 0.68`：必须对照原图和相邻气泡笔画后再决定，不能盲从告警。
 - **断句、字号、竖排符号**：按 [style_and_pitfalls.md §2](references/style_and_pitfalls.md) 执行，核心是「在符合自然气口的前提下尽量贴合气泡框体」。
-- **修图**：按 [style_and_pitfalls.md §3](references/style_and_pitfalls.md) 执行。框内残墨用避开黑框的内缩遮罩加 `solid_fill`；黑框被擦断时用 `erase_rects` 还原；框外无框字用 `tight_halo_rects` 加 `neural`。
+- **修图**：按 [style_and_pitfalls.md §3](references/style_and_pitfalls.md) 执行。先看 `INPAINTED` / `before_result`，底图已干净就不重跑 `tight_halo_rects`；封闭黑底/纯黑气泡按气泡处理而非框外无框字；框内残墨用避开黑框的内缩遮罩（如 `suggested_smudge_rect_xyxy` / `auto_detect_ink_rects`）加 `solid_fill`，爆刺/放射线气泡尖刺边缘改用 `neural`、严禁对整框外接矩形用 `add_rects` + `solid_fill`；黑框被擦断时用 `erase_rects` 还原；框外无框字用 `tight_halo_rects` 加 `neural`；`paste_overlays` 仅作最后微缝克隆手段，禁止用大贴片遮盖未擦净原文。
 - **不翻译的范围**（封面、刊头、目录页、预告页、拟声词）：见 [style_and_pitfalls.md §4](references/style_and_pitfalls.md)。
 - **按页批量编辑降噪（减少重复渲染与队列排队）**：同一页需要改多个框或多次修图时，中间步骤一律传 `re_render=False`（如 `mtui_update_regions(..., re_render=False)`、`mtui_edit_mask_and_inpaint(..., re_render=False)`、`mtui_delete_regions(..., re_render=False)`、`mtui_merge_regions(..., re_render=False)`），等该页（或本分片页段）全部改完后再统一执行一次 `mtui_render_pages` 与单页/页段子集 `mtui_qa_audit`。
 

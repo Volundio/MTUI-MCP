@@ -254,7 +254,7 @@ def extract_tight_halo_glyph_mask(
         for did in range(1, n_d):
             if not np.any((d_lbl == did) & white_dil):
                 standalone_dark_px += int(d_stats[did, cv2.CC_STAT_AREA])
-        if standalone_dark_px < 40 and dark_px < 0.32 * white_px:
+        if standalone_dark_px < max(40, int(0.06 * white_px)) and dark_px < 0.32 * white_px:
             chosen = (white_vc, white_grow)
         else:
             chosen = (dark_vc, dark_grow)
@@ -346,13 +346,14 @@ def extract_bubble_border_shield(base_rgb: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
     dark = (gray < 145).astype(np.uint8)
     n_c, c_lbl, c_stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
-    core_border = np.zeros((h, w), dtype=np.uint8)
+    lut = np.zeros(n_c, dtype=np.uint8)
     for cid in range(1, n_c):
         _, _, cw0, ch0, area = c_stats[cid]
         # True bubble outlines & panel borders span >=65px on BOTH axes and are hollow frames (`bbox_area >= 4.2 * ink_area`),
         # whereas solid kanji, emphasis dots, furigana, and 1D `――` / `││` dashes (`min(cw0, ch0) < 65`) are never matched!
         if cw0 >= 65 and ch0 >= 65 and area >= 180 and (float(cw0) * float(ch0)) >= 4.2 * float(area):
-            core_border[c_lbl == cid] = 255
+            lut[cid] = 255
+    core_border = lut[c_lbl]
     if not np.any(core_border):
         return core_border
     # Include 1px anti-aliased gray fringe (`gray < 215`) attached to the outline so border anti-aliasing stays crisp
@@ -376,9 +377,13 @@ def apply_mask_operations(
     erase_brush_strokes: Optional[list[dict[str, Any]]] = None,
     clear_region_indices: Optional[list[int]] = None,
     protect_bubble_borders: bool = True,
+    aborted_tight_halo_rects: Optional[list[dict[str, Any]]] = None,
+    shield_stats: Optional[dict[str, int]] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Apply mask additions and erasures, returning `(new_mask, added_delta, removed_delta)`."""
     h, w = base_rgb.shape[:2]
+    s = max(1.0, min(2.5, min(h, w) / 1350.0))
+    s2 = s * s
     prev_mask = (
         initial_mask.copy()
         if (initial_mask is not None and initial_mask.shape == (h, w))
@@ -392,6 +397,58 @@ def apply_mask_operations(
         if (protect_bubble_borders and (add_rects or dilate_regions or auto_detect_ink_rects))
         else None
     )
+    shield_bin: Optional[np.ndarray] = None
+    shield_dil3: Optional[np.ndarray] = None
+    if border_shield is not None and np.any(border_shield > 0):
+        shield_bin = border_shield > 0
+        shield_dil3 = cv2.dilate(border_shield, np.ones((3, 3), dtype=np.uint8)) > 0
+    base_gray_cache: Optional[np.ndarray] = None
+    unshielded_dark_cache: Optional[np.ndarray] = None
+    protected_total = 0
+
+    def _get_base_gray() -> np.ndarray:
+        nonlocal base_gray_cache
+        if base_gray_cache is None:
+            base_gray_cache = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
+        return base_gray_cache
+
+    def _apply_shield(target_mask: np.ndarray, *, drop_slivers: bool) -> None:
+        nonlocal protected_total, unshielded_dark_cache
+        if shield_bin is None or shield_dil3 is None:
+            return
+        hit = (target_mask > 0) & shield_bin
+        hit_px = int(hit.sum())
+        if hit_px == 0:
+            return
+        protected_total += hit_px
+        target_mask[hit] = 0
+        if not drop_slivers or not np.any(target_mask > 0):
+            return
+        n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(target_mask, connectivity=8)
+        if n_cc <= 2:
+            return
+        largest_cid = int(np.argmax(cc_stats[1:, cv2.CC_STAT_AREA])) + 1
+        sliver_max_area = int(round(600.0 * s2))
+        dark_ink_max_px = int(round(10.0 * s2))
+        if unshielded_dark_cache is None:
+            unshielded_dark_cache = (_get_base_gray() < 145) & (~shield_bin)
+        keep_lut = np.full(n_cc, 255, dtype=np.uint8)
+        keep_lut[0] = 0
+        for cid in range(1, n_cc):
+            if cid == largest_cid:
+                continue
+            c_area = int(cc_stats[cid, cv2.CC_STAT_AREA])
+            if c_area >= sliver_max_area:
+                continue
+            cx0 = int(cc_stats[cid, cv2.CC_STAT_LEFT])
+            cy0 = int(cc_stats[cid, cv2.CC_STAT_TOP])
+            cw0 = int(cc_stats[cid, cv2.CC_STAT_WIDTH])
+            ch0 = int(cc_stats[cid, cv2.CC_STAT_HEIGHT])
+            sub_c = cc_lbl[cy0 : cy0 + ch0, cx0 : cx0 + cw0] == cid
+            if np.any(sub_c & shield_dil3[cy0 : cy0 + ch0, cx0 : cx0 + cw0]):
+                if int(np.sum(sub_c & unshielded_dark_cache[cy0 : cy0 + ch0, cx0 : cx0 + cw0])) < dark_ink_max_px:
+                    keep_lut[cid] = 0
+        target_mask[:, :] = keep_lut[cc_lbl]
 
     # 1. Additions
     for rect in add_rects or []:
@@ -403,8 +460,7 @@ def apply_mask_operations(
             if x2 > x1 and y2 > y1:
                 rect_m = np.zeros((h, w), dtype=np.uint8)
                 rect_m[y1:y2, x1:x2] = 255
-                if border_shield is not None:
-                    rect_m[border_shield > 0] = 0
+                _apply_shield(rect_m, drop_slivers=True)
                 cur = cv2.bitwise_or(cur, rect_m)
                 explicit_add = cv2.bitwise_or(explicit_add, rect_m)
 
@@ -439,21 +495,18 @@ def apply_mask_operations(
                 k = px * 2 + 1
                 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
                 dil_part = cv2.dilate(existing_in_reg, kernel)
-                if border_shield is not None:
-                    dil_part[border_shield > 0] = 0
+                _apply_shield(dil_part, drop_slivers=True)
                 cur = cv2.bitwise_or(cur, dil_part)
                 explicit_add = cv2.bitwise_or(explicit_add, dil_part)
             else:
-                if border_shield is not None:
-                    rm[border_shield > 0] = 0
+                _apply_shield(rm, drop_slivers=True)
                 cur = cv2.bitwise_or(cur, rm)
                 explicit_add = cv2.bitwise_or(explicit_add, rm)
 
     for ink_rect in auto_detect_ink_rects or []:
         if len(ink_rect) >= 4:
             ink_m = auto_detect_ink_mask_in_rect(base_rgb, ink_rect, dilate_px=5)
-            if border_shield is not None:
-                ink_m[border_shield > 0] = 0
+            _apply_shield(ink_m, drop_slivers=False)
             cur = cv2.bitwise_or(cur, ink_m)
             explicit_add = cv2.bitwise_or(explicit_add, ink_m)
 
@@ -465,9 +518,49 @@ def apply_mask_operations(
             tx2 = max(0, min(w, int(round(th_rect[2]))))
             ty2 = max(0, min(h, int(round(th_rect[3]))))
             if tx2 > tx1 and ty2 > ty1:
+                # Extract tight halo BEFORE clearing `cur[ty1:ty2, tx1:tx2]` so collapse guard can safely abort!
+                th_mask = extract_tight_halo_glyph_mask(base_rgb, [tx1, ty1, tx2, ty2], halo_dilate_px=3)
+                prev_in = cur[ty1:ty2, tx1:tx2] > 0
+                th_in = th_mask[ty1:ty2, tx1:tx2] > 0
+                prev_px = int(prev_in.sum())
+                th_px = int(th_in.sum())
+                abort_reason: Optional[str] = None
+                if th_px < 40:
+                    abort_reason = f"empty_tight_halo(th_px={th_px}, prev_px={prev_px})"
+                elif prev_px >= 2000 and th_px < 0.08 * prev_px:
+                    dropped = prev_in & (~th_in)
+                    if np.any(dropped):
+                        sub_gray = _get_base_gray()[ty1:ty2, tx1:tx2]
+                        bg_med = float(np.median(sub_gray[prev_in]))
+                        hi_c = dropped & (np.abs(sub_gray.astype(np.float32) - bg_med) >= 100.0)
+                        n_g, _, g_stats, _ = cv2.connectedComponentsWithStats(hi_c.astype(np.uint8), connectivity=8)
+                        g_comps = 0
+                        g_px = 0
+                        max_g_area = int(round(1600.0 * s2))
+                        max_g_dim = int(round(60.0 * s))
+                        for gid in range(1, n_g):
+                            _, _, gw, gh, ga = g_stats[gid]
+                            if 10 <= ga <= max_g_area and max(gw, gh) <= max_g_dim:
+                                g_comps += 1
+                                g_px += int(ga)
+                        if g_comps >= 6 and g_px >= 400:
+                            abort_reason = (
+                                f"collapse_guard(th_px={th_px}, prev_px={prev_px}, "
+                                f"dropped_glyph_comps={g_comps}, dropped_glyph_px={g_px})"
+                            )
+                if abort_reason is not None:
+                    if aborted_tight_halo_rects is not None:
+                        aborted_tight_halo_rects.append(
+                            {
+                                "rect_xyxy": [tx1, ty1, tx2, ty2],
+                                "reason": abort_reason,
+                                "prev_mask_pixels": prev_px,
+                                "extracted_tight_pixels": th_px,
+                            }
+                        )
+                    continue
                 # First un-mask everything inside `th_rect` so accidentally wiped eyes/hair/borders revert to Raw!
                 cur[ty1:ty2, tx1:tx2] = 0
-                th_mask = extract_tight_halo_glyph_mask(base_rgb, [tx1, ty1, tx2, ty2], halo_dilate_px=3)
                 cur = cv2.bitwise_or(cur, th_mask)
                 explicit_add = cv2.bitwise_or(explicit_add, th_mask)
 
@@ -506,6 +599,8 @@ def apply_mask_operations(
     cur = np.where(cur > 0, 255, 0).astype(np.uint8)
     added = np.where((cur > 0) & ((prev_mask == 0) | (explicit_add > 0)), 255, 0).astype(np.uint8)
     removed = np.where((prev_mask > 0) & (cur == 0), 255, 0).astype(np.uint8)
+    if shield_stats is not None:
+        shield_stats["border_shield_protected_pixels"] = int(protected_total)
     return cur, added, removed
 
 
@@ -608,6 +703,7 @@ def local_inpaint_crop(
     method: str = "telea",  # "solid_fill" | "telea" | "ns" | "blur"
     *,
     blur_radius: int = 0,
+    border_shield: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Fast local OpenCV / solid-fill / frosted-blur repair on an RGB image/crop and `{0, 255}` mask."""
     out = image_rgb.copy()
@@ -621,17 +717,39 @@ def local_inpaint_crop(
     if method == "solid_fill":
         # Per-component ring sampling: snap to pure white paper background when ring is bright so nearby hair/lines never turn white background into a gray rectangle!
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        shield_dil3: Optional[np.ndarray] = None
+        if border_shield is not None and border_shield.shape[:2] == binary.shape[:2] and np.any(border_shield > 0):
+            shield_u8 = np.where(border_shield > 0, 255, 0).astype(np.uint8)
+            shield_dil3 = cv2.dilate(shield_u8, np.ones((3, 3), dtype=np.uint8)) > 0
         n_comp, comp_lbl = cv2.connectedComponents(binary, connectivity=8)
         for cid in range(1, n_comp):
             cmask = comp_lbl == cid
             dilated = cv2.dilate(cmask.astype(np.uint8), k, iterations=1) > 0
-            ring = dilated & (~binary.astype(bool))
+            ring_full = dilated & (~binary.astype(bool))
+            ring_hit_shield = bool(shield_dil3 is not None and np.any(ring_full & shield_dil3))
+            if ring_hit_shield:
+                ring_clean = ring_full & (~shield_dil3)
+                ring = ring_clean if int(np.sum(ring_clean)) >= 12 else ring_full
+            else:
+                ring = ring_full
             if np.any(ring):
                 ring_px = image_rgb[ring]
                 ring_luma = np.mean(ring_px, axis=1)
                 if float(np.percentile(ring_luma, 75)) >= 242.0:
                     bright_ring = ring_px[ring_luma >= 240.0]
                     fill_rgb = np.median(bright_ring, axis=0).astype(np.uint8) if len(bright_ring) > 0 else np.array([255, 255, 255], dtype=np.uint8)
+                elif ring_hit_shield:
+                    cmask_px = image_rgb[cmask]
+                    cmask_luma = np.mean(cmask_px, axis=1)
+                    if float(np.mean(cmask_luma >= 242.0)) >= 0.55:
+                        bright_in = cmask_px[cmask_luma >= 240.0]
+                        fill_rgb = (
+                            np.median(bright_in, axis=0).astype(np.uint8)
+                            if len(bright_in) > 0
+                            else np.array([255, 255, 255], dtype=np.uint8)
+                        )
+                    else:
+                        fill_rgb = np.median(ring_px, axis=0).astype(np.uint8)
                 else:
                     fill_rgb = np.median(ring_px, axis=0).astype(np.uint8)
             else:
@@ -655,6 +773,7 @@ def apply_incremental_local_repair(
     padding: int = 48,
     *,
     blur_radius: int = 0,
+    border_shield: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Incremental repair matching `EditorControllerInpaintService.async_inpaint`."""
     h, w = base_rgb.shape[:2]
@@ -668,7 +787,13 @@ def apply_incremental_local_repair(
         return result
 
     if previous_inpainted_rgb is None or previous_inpainted_rgb.shape[:2] != (h, w):
-        return local_inpaint_crop(base_rgb, new_mask, method=method, blur_radius=blur_radius)
+        return local_inpaint_crop(
+            base_rgb,
+            new_mask,
+            method=method,
+            blur_radius=blur_radius,
+            border_shield=border_shield,
+        )
 
     result = previous_inpainted_rgb.copy()
     if np.any(removed_delta):
@@ -681,10 +806,16 @@ def apply_incremental_local_repair(
         y2 = min(h, int(np.max(ys)) + padding + 1)
         x1 = max(0, int(np.min(xs)) - padding)
         x2 = min(w, int(np.max(xs)) + padding + 1)
+        shield_patch = (
+            border_shield[y1:y2, x1:x2]
+            if (border_shield is not None and border_shield.shape[:2] == (h, w))
+            else None
+        )
         repaired_patch = local_inpaint_crop(
             result[y1:y2, x1:x2],
             added_delta[y1:y2, x1:x2],
             method=method,
+            border_shield=shield_patch,
         )
         result[y1:y2, x1:x2] = repaired_patch
 
@@ -1133,7 +1264,30 @@ def manage_page_paste_overlays(
     overlays.append(new_item)
     image_data["paste_overlays"] = overlays
     saved = save_page_json_atomic(paths, image_key, image_data)
-    return resolve_page_paths(saved), {
+    summary: dict[str, Any] = {
         "added_overlay": {k: v for k, v in new_item.items() if k != "image"},
         "count": len(overlays),
     }
+    patch_area = target_w * target_h
+    if patch_area >= 15000.0:
+        ox1 = float(target_center_xy[0]) - target_w / 2.0
+        oy1 = float(target_center_xy[1]) - target_h / 2.0
+        ox2 = float(target_center_xy[0]) + target_w / 2.0
+        oy2 = float(target_center_xy[1]) + target_h / 2.0
+        overlapping_regions: list[int] = []
+        for r_idx, reg in enumerate(image_data.get("regions") or []):
+            if not isinstance(reg, dict):
+                continue
+            rx1, ry1, rx2, ry2 = region_bbox_xyxy(reg)
+            if rx2 <= rx1 or ry2 <= ry1:
+                continue
+            if min(ox2, rx2) > max(ox1, rx1) and min(oy2, ry2) > max(oy1, ry1):
+                overlapping_regions.append(r_idx)
+        if overlapping_regions:
+            summary["warning"] = (
+                f"Oversized paste_overlay ({int(round(target_w))}x{int(round(target_h))}="
+                f"{int(round(patch_area))}px >= 15000px) overlaps active region(s) {overlapping_regions}. "
+                "Do not hide dirty inpainting or un-erased text under a giant patch; repair the underlying "
+                "mask/inpainted image via `mtui_edit_mask_and_inpaint` instead."
+            )
+    return resolve_page_paths(saved), summary
